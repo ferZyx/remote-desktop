@@ -89,7 +89,7 @@ static class WindowsActions {
   public static void Run(string c, string v) {
     if (c == "t") {
       if (list == null) list = new Switcher();
-      if (v != "e") list.Move(v); else if (!list.Finish()) Program.Log("Windows не дала перейти в выбранное окно");
+      if (v != "e") list.Go(v); else if (!list.Finish()) Program.Log("Windows не дала перейти в выбранное окно");
     } else if (c == "s") {
       if (v == "up") Chord(Win, Tab); else if (v == "down") Chord(Win, D);
       else Chord(Ctrl, Win, v == "right" ? Right : Left);
@@ -277,7 +277,12 @@ class Program : Form {
   }
 
   /// <summary>Адрес Mac берётся из файла mac.txt рядом с программой</summary>
-  [STAThread] static void Main() {
+  [STAThread] static void Main(string[] args) {
+    // --test: показать список на секунду и записать в журнал, как ходит выбор
+    if (args.Length > 0 && args[0] == "--test") {
+      SetProcessDpiAwarenessContext((IntPtr)(-4));
+      try { Log("проверка: " + new Switcher().Test()); } catch (Exception e) { Log("проверка: " + e); } return;
+    }
     bool first; using (new Mutex(true, "RdGestures", out first)) {
       if (!first) return;
       // Без этого список окон на экране с масштабом 200% был бы размытым

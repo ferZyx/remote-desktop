@@ -11,8 +11,9 @@ using System.Windows.Forms;
 class Switcher : Form {
   [StructLayout(LayoutKind.Sequential)] struct Rect { public int L, T, R, B; }
   [StructLayout(LayoutKind.Sequential)] struct Place { public int Size, Flags, Show; public Point Min, Max; public Rect Normal; }
-  [StructLayout(LayoutKind.Sequential)] struct ThumbInfo { public int Flags; public Rect To, From; public byte Opacity; public int Visible, ClientOnly; }
-  [StructLayout(LayoutKind.Sequential)] struct MouseInput { public int Type; public IntPtr Pad; public int Y, Data, Flags, Time; public IntPtr Extra; }
+  // Структуры dwmapi упакованы без выравнивания
+  [StructLayout(LayoutKind.Sequential, Pack = 1)] struct ThumbInfo { public int Flags; public Rect To, From; public byte Opacity; public int Visible, ClientOnly; }
+  [StructLayout(LayoutKind.Sequential)] struct MouseInput { public int Type; public IntPtr Shift; public int Data, Flags, Time; public IntPtr Extra; }
   delegate bool EnumProc(IntPtr w, IntPtr p);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr p);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
@@ -125,7 +126,7 @@ class Switcher : Form {
   }
 
   /// <summary>Двигает выбор на одно окно; на краю остаётся на месте</summary>
-  public void Move(string way) {
+  public void Go(string way) {
     if (!Active) { Open(); return; }
     var now = tiles[selected]; int next = selected;
     if (way == "1" || way == "-1") {
@@ -140,6 +141,18 @@ class Switcher : Form {
       }
     }
     if (next != selected) { selected = next; Invalidate(); Update(); }
+  }
+
+  /// <summary>Самопроверка: проходит по списку до всех краёв и описывает путь без названий окон</summary>
+  public string Test() {
+    var o = new StringBuilder(); Go("1"); if (!Active) return "окон нет";
+    o.Append("окон " + tiles.Count + ", строк " + (tiles[tiles.Count - 1].Row + 1) + ", список " + Width + "x" + Height + ", миниатюр " + tiles.FindAll(delegate(Tile t) { return t.Thumb != IntPtr.Zero; }).Count);
+    foreach (string way in new[] { "up", "1", "down", "-1", "up" }) {
+      o.Append("; " + way + ":"); for (int i = 0; i < tiles.Count + 2; i++) { Go(way); if (i < 6 || i > tiles.Count) o.Append(" " + selected); }
+      Application.DoEvents(); System.Threading.Thread.Sleep(150);
+    }
+    Active = false; ShowWindow(Handle, 0); foreach (var t in tiles) if (t.Thumb != IntPtr.Zero) DwmUnregisterThumbnail(t.Thumb);
+    return o.ToString();
   }
 
   /// <summary>Закрывает список и переходит в выбранное окно</summary>
