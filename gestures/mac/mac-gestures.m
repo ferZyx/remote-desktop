@@ -125,11 +125,30 @@ static bool isRustDesk(pid_t pid) {
   return answer;
 }
 
+// Alt+Tab с ноутбука: зажат ли Alt, открыт ли им список программ и когда был последний Tab
+static bool altDown = false; static _Atomic bool altTab = false; static _Atomic double altTime = 0;
+
+/** Превращает Alt+Tab с ноутбука в Cmd+Tab: сам Mac на Option+Tab ничего не делает. true — событие забрали */
+static bool altTabKey(CGEventType type, CGEventRef e) {
+  int64_t code = CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode); CGEventFlags f = CGEventGetFlags(e);
+  if (type == kCGEventFlagsChanged) {
+    // 58 и 61 — левый и правый Option
+    if (code == 58 || code == 61) altDown = f & kCGEventFlagMaskAlternate;
+    if (!altDown && altTab) { altTab = false; appEnd(); }
+    return false;
+  }
+  if (code != kTab || !(altDown || (f & kCGEventFlagMaskAlternate)) || (f & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl))) return false;
+  if (type == kCGEventKeyDown) { if (!altTab) say(@"Alt+Tab с ноутбука"); altTab = true; altTime = now(); appStep(f & kCGEventFlagMaskShift ? -1 : 1); }
+  return true;
+}
+
 static CFMachPortRef tap = NULL;
-/** Убирает прокрутку тачпадом от RustDesk, пока её делаем мы: иначе она была бы двойной */
-static CGEventRef onScroll(CGEventTapProxy p, CGEventType type, CGEventRef e, void *u) {
+/** Разбирает ввод от RustDesk: Alt+Tab переводит в Cmd+Tab, а прокрутку тачпадом убирает, пока её делаем мы */
+static CGEventRef onInput(CGEventTapProxy p, CGEventType type, CGEventRef e, void *u) {
   // Система отключает перехват, если он однажды ответил медленно
   if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { CGEventTapEnable(tap, true); return e; }
+  // Клавиши меняем только у RustDesk: клавиатура самого Mac работает как обычно
+  if (type != kCGEventScrollWheel) return isRustDesk((pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID)) && altTabKey(type, e) ? NULL : e;
   // Колесо мыши не трогаем: у него этот признак равен нулю
   if (!CGEventGetIntegerValueField(e, kCGScrollWheelEventIsContinuous)) return e;
   if (now() - touchTime > 5) return e;
@@ -139,7 +158,7 @@ static CGEventRef onScroll(CGEventTapProxy p, CGEventType type, CGEventRef e, vo
 /** Держит перехват прокрутки в отдельном потоке */
 static void startTap(void) {
   [NSThread detachNewThreadWithBlock:^{
-    tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventScrollWheel), onScroll, NULL);
+    tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged), onInput, NULL);
     if (!tap) { say(@"перехват прокрутки не создан"); return; }
     CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
     CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes); CFRunLoopRun();
@@ -245,7 +264,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (r <= 0) {
       if (gliding) continue;
       // Конец жеста мог потеряться: не оставляем Cmd зажатым
-      if ((switching || zooming || panning) && -seen.timeIntervalSinceNow > 1.5) { appEnd(); zoomEnd(); panEnd(); }
+      // Отпускание Alt могло потеряться вместе с сеансом
+      if (altTab) { if (now() - altTime > 15) { altTab = false; appEnd(); } }
+      else if ((switching || zooming || panning) && -seen.timeIntervalSinceNow > 1.5) { appEnd(); zoomEnd(); panEnd(); }
       // Адрес Tailscale сменился или пропал: перезапускаемся, launchd поднимет заново
       if (tailscaleAddress() != address) return 1;
       continue;
