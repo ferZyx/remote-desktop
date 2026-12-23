@@ -1,0 +1,20 @@
+{
+  "//": "Шаблон .mcp.json для Claude Code (сам .mcp.json в .gitignore). Скопировать в .mcp.json и заменить <WORKSPACE> на абсолютный путь копии проекта. Порт 9151 — Serena с контекстом claude-code; Codex использует 9149 (.codex/config.toml.example).",
+  "mcpServers": {
+    "remote-desktop-serena-mcp": {
+      "type": "stdio",
+      "command": "<WORKSPACE>/.claude/mcp/start-shared-serena.sh",
+      "args": [
+        "--stdio-bridge",
+        "--project",
+        "<WORKSPACE>",
+        "--port",
+        "9151",
+        "--context",
+        "claude-code",
+        "--idle-timeout",
+        "1800"
+      ]
+    }
+  }
+}

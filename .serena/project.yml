@@ -1,0 +1,21 @@
+# Настройки Serena проекта remote-desktop
+project_name: remote-desktop
+# cpp — это clangd, он понимает и Objective-C. Когда появится форк RustDesk, добавить rust
+language_servers:
+- cpp
+encoding: utf-8
+ignore_all_files_in_gitignore: true
+ignored_paths:
+- .env
+- .env.*
+- '**/.env'
+- '**/.env.*'
+- '**/PASSWORDS.md'
+- temp/**
+- '**/target/**'
+- .git/**
+read_only: false
+initial_prompt: >-
+  Проект remote-desktop: управление Mac с ноутбука. Сначала прочитай AGENTS.md и память MEMORY (индекс),
+  затем памяти по задаче. Монитор отключать только с автооткатом и с разрешения пользователя.
+  .env и temp/PASSWORDS.md не читать. Памяти обновлять после каждой правки кода.

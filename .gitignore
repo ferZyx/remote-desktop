@@ -1,0 +1,7 @@
+mac-screen/mac-screen
+.DS_Store
+temp/
+.env
+.env.*
+/.mcp.json
+/.codex/config.toml
