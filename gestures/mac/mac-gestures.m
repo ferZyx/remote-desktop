@@ -24,9 +24,23 @@ static void key(CGKeyCode code, bool down, CGEventFlags flags) {
   CGEventSetFlags(e, flags); CGEventPost(kCGHIDEventTap, e); CFRelease(e);
 }
 
+/** Какие из наших признаков (Ctrl, Fn) система считает зажатыми */
+static CGEventFlags stuckFlags(void) {
+  return CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & (kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskControl);
+}
+
+/** Отпускает Fn и Ctrl: признаки из нашей стрелки macOS запоминает как зажатые клавиши, и буква Т/N открывает центр уведомлений */
+static void releaseFlags(void) {
+  // 63 — Fn, 59 — левый Ctrl
+  const CGKeyCode codes[] = {63, 59};
+  for (int i = 0; i < 2; i++) {
+    CGEventRef e = CGEventCreateKeyboardEvent(NULL, codes[i], false);
+    CGEventSetType(e, kCGEventFlagsChanged); CGEventSetFlags(e, 0); CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+  }
+}
+
 /** Нажимает Ctrl + стрелку: этими сочетаниями macOS управляет столами и Mission Control */
 static void controlArrow(CGKeyCode code) {
-  // Отдельный источник: наши Ctrl и Fn не смешиваются с состоянием настоящей клавиатуры и не залипают
   static CGEventSourceRef source = NULL; if (!source) source = CGEventSourceCreate(kCGEventSourceStatePrivate);
   // Без признака Fn система не узнаёт стрелки в своих сочетаниях
   CGEventFlags f = kCGEventFlagMaskControl | kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
@@ -34,6 +48,7 @@ static void controlArrow(CGKeyCode code) {
     CGEventRef e = CGEventCreateKeyboardEvent(source, code, down);
     CGEventSetFlags(e, f); CGEventPost(kCGHIDEventTap, e); CFRelease(e);
   }
+  releaseFlags();
 }
 
 static bool switching = false; static int switchSteps = 0;
@@ -246,6 +261,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
   if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt: @(firstWait())})) {
     say(@"жду «Универсальный доступ»"); sleep(10); return 1;
   }
+  if (argc > 1 && !strcmp(argv[1], "--test-keys")) {
+    // Открываем и закрываем Mission Control и смотрим, не осталось ли зажатых клавиш
+    for (int i = 0; i < 2; i++) { controlArrow(kUp); usleep(900000); say(@"зажато после свайпа: %llx", (unsigned long long)stuckFlags()); }
+    return 0;
+  }
+  // Прошлый запуск мог оставить Fn зажатым
+  if (stuckFlags() & kCGEventFlagMaskSecondaryFn) { releaseFlags(); usleep(100000); say(@"Fn был зажат, после отпускания: %llx", (unsigned long long)stuckFlags()); }
   if (argc > 1 && !strcmp(argv[1], "--test")) { for (int i = 0; i < 4; i++) measure(i % 2); return 0; }
   // Слушаем только адрес Tailscale: из домашней или чужой сети порт недоступен
   in_addr_t address; while (!(address = tailscaleAddress())) sleep(3);
