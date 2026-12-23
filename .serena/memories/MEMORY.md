@@ -7,6 +7,7 @@
 - [project-overview](project-overview.md) — цель, что работает сейчас, что дальше
 - [mac-displays](mac-displays.md) — виртуальный экран, отключение монитора, автооткат, ловушки
 - [rustdesk-image-quality](rustdesk-image-quality.md) — почему картинка мылится и как получить 2880×1920
+- [gestures](gestures.md) — жесты с тачпада ноутбука без форка, ловушки Windows и RustDesk
 
 ## Справка
 
