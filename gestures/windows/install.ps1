@@ -8,6 +8,8 @@ $task = 'RdGestures'
 # Останавливаем прошлую версию
 Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
 Get-Process RdGestures -ErrorAction SilentlyContinue | Stop-Process -Force
+# Прошлая версия могла не успеть вернуть жесты Windows
+if (Test-Path $exe) { Start-Process $exe -ArgumentList "--restore" -Wait }
 if ($Remove) { Unregister-ScheduledTask -TaskName $task -Confirm:$false; 'removed'; return }
 
 New-Item -ItemType Directory -Force $dir | Out-Null

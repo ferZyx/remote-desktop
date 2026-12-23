@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 /// <summary>Одно касание тачпада</summary>
 struct Touch { public int Id; public double X, Y; }
@@ -64,15 +65,55 @@ static class Hid {
   }
 }
 
+/// <summary>Отключает жесты Windows тремя и четырьмя пальцами на время сеанса и возвращает как было</summary>
+static class WindowsGestures {
+  const string Key = @"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad";
+  static readonly string[] Names = { "ThreeFingerSlideEnabled", "FourFingerSlideEnabled" };
+  static readonly string Saved = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "saved-gestures.txt");
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr w, uint m, IntPtr a, string b, uint flags, uint ms, out IntPtr r);
+
+  /// <summary>Сообщает системе, что настройки тачпада изменились</summary>
+  static void Notify() { IntPtr r; SendMessageTimeout((IntPtr)0xFFFF, 0x1A, IntPtr.Zero, Key, 2, 200, out r); }
+
+  /// <summary>Запоминает настройки пользователя и отключает жесты</summary>
+  public static void Disable() {
+    using (var k = Registry.CurrentUser.CreateSubKey(Key)) {
+      // Файл уже есть — жесты отключены нами, исходные значения не перезаписываем
+      if (!File.Exists(Saved)) {
+        var lines = new List<string>(); foreach (string n in Names) lines.Add(n + "=" + (k.GetValue(n) ?? "none"));
+        File.WriteAllLines(Saved, lines.ToArray());
+      }
+      foreach (string n in Names) k.SetValue(n, 0, RegistryValueKind.DWord);
+    }
+    Notify();
+  }
+
+  /// <summary>Возвращает настройки пользователя; без сохранённого файла ничего не делает</summary>
+  public static bool Restore() {
+    if (!File.Exists(Saved)) return false;
+    using (var k = Registry.CurrentUser.CreateSubKey(Key))
+      foreach (string line in File.ReadAllLines(Saved)) {
+        string[] v = line.Split('='); if (v.Length != 2) continue;
+        // Значения не было — действовал стандартный вариант Windows
+        if (v[1] == "none") k.DeleteValue(v[0], false); else k.SetValue(v[0], unchecked((int)long.Parse(v[1])), RegistryValueKind.DWord);
+      }
+    File.Delete(Saved); Notify(); return true;
+  }
+}
+
 /// <summary>Распознаёт жесты по кадрам касаний; размеры — в долях ширины тачпада</summary>
 class Recognizer {
-  readonly Action<string, string> send;
+  readonly Action<string, string> send; readonly Action<string> log;
+  int most; double farX, farY, farGap; int frames;
   Dictionary<int, Touch> start = new Dictionary<int, Touch>();
   int fingers; double startGap, lastGap, stepX; bool zoom, apps, done;
-  public Recognizer(Action<string, string> send) { this.send = send; }
+  public Recognizer(Action<string, string> send, Action<string> log) { this.send = send; this.log = log; }
 
   /// <summary>Заканчивает текущий жест</summary>
   public void End() {
+    // Итог касания: по нему видно, чего не хватило до жеста. Одиночные касания не пишем
+    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, сдвиг x {2:F2} y {3:F2}, щипок {4:F2}, итог {5}", most, frames, farX, farY, farGap, zoom ? "щипок" : apps ? "программы" : done ? "свайп" : "нет жеста"));
+    most = frames = 0; farX = farY = farGap = 0;
     // Конец отправляем трижды: UDP может потерять пакет
     for (int i = 0; i < 3; i++) { if (zoom) send("z", "e"); if (apps) send("t", "e"); }
     zoom = apps = done = false; fingers = 0; start.Clear();
@@ -84,6 +125,7 @@ class Recognizer {
   /// <summary>Обрабатывает один кадр</summary>
   public void Frame(List<Touch> t) {
     if (t.Count == 0) { End(); return; }
+    most = Math.Max(most, t.Count); frames++;
     bool same = t.Count == fingers; foreach (var f in t) same = same && start.ContainsKey(f.Id);
     if (!same) {
       // Пальцы убирают не одновременно: после жеста тремя не начинаем щипок двумя
@@ -96,9 +138,10 @@ class Recognizer {
     double dx = 0, dy = 0;
     foreach (var f in t) { dx += f.X - start[f.Id].X; dy += f.Y - start[f.Id].Y; }
     dx /= t.Count; dy /= t.Count;
+    if (Math.Abs(dx) > Math.Abs(farX)) farX = dx; if (Math.Abs(dy) > Math.Abs(farY)) farY = dy;
 
     if (t.Count == 2 && !done) {
-      double gap = Gap(t), change = Math.Abs(gap - startGap);
+      double gap = Gap(t), change = Math.Abs(gap - startGap); farGap = Math.Max(farGap, change);
       // Щипок — это когда пальцы расходятся заметнее, чем сдвигаются вместе
       if (!zoom && change > 0.05 && change > 1.5 * Math.Sqrt(dx * dx + dy * dy)) { zoom = true; lastGap = gap; send("z", "b"); }
       else if (zoom && gap > 0.01 && Math.Abs(gap / lastGap - 1) > 0.002) { send("z", (gap / lastGap - 1).ToString("F4", CultureInfo.InvariantCulture)); lastGap = gap; }
@@ -119,6 +162,9 @@ class Program : Form {
   [StructLayout(LayoutKind.Sequential)] struct RawDevice { public ushort Page, Usage; public uint Flags; public IntPtr Window; }
   [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices(RawDevice[] d, uint n, uint size);
   [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr h, uint command, byte[] data, ref uint size, uint header);
+  delegate void WindowEvent(IntPtr hook, uint e, IntPtr w, int o, int c, uint thread, uint time);
+  [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WindowEvent f, uint pid, uint thread, uint flags);
+  WindowEvent onWindow; // поле, чтобы сборщик мусора не удалил обработчик
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n);
@@ -146,8 +192,13 @@ class Program : Form {
       number = Math.Max(number + 1, (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000);
       byte[] b = Encoding.ASCII.GetBytes(number + " " + c + " " + v);
       try { udp.Send(b, b.Length); } catch (SocketException e) { Log("отправка: " + e.Message); }
-      if (c != "z" || v == "b") Log("жест " + c + " " + v);
-    });
+      if (c != "z" || v == "b") Log("отправлено " + c + " " + v);
+    }, Log);
+    // Следим за сменой окна сразу, а не при первом касании: Windows решает о жесте в его начале
+    onWindow = delegate { SessionActive(); };
+    SetWinEventHook(3, 3, IntPtr.Zero, onWindow, 0, 0, 0);
+    FormClosed += delegate { WindowsGestures.Restore(); };
+    BeginInvoke(new Action(delegate { SessionActive(); }));
     var d = new[] { new RawDevice { Page = 0x0D, Usage = 5, Flags = 0x100, Window = Handle } };
     Log("запуск, Mac " + mac + ", тачпад " + RegisterRawInputDevices(d, 1, (uint)Marshal.SizeOf(typeof(RawDevice))));
   }
@@ -158,12 +209,16 @@ class Program : Form {
   /// <summary>Проверяет, что впереди окно сеанса RustDesk, а не его главное окно</summary>
   bool SessionActive() {
     IntPtr w = GetForegroundWindow(); if (w == lastWindow) return active;
-    lastWindow = w; active = false;
+    lastWindow = w; bool was = active; active = false; string name = "?";
     try {
       uint pid; GetWindowThreadProcessId(w, out pid); var title = new StringBuilder(256); GetWindowText(w, title, 256);
-      using (var p = Process.GetProcessById((int)pid)) active = p.ProcessName.ToLowerInvariant() == "rustdesk" && title.ToString() != "RustDesk";
-      if (active) Log("окно сеанса: впереди");
+      using (var p = Process.GetProcessById((int)pid)) { name = p.ProcessName; active = name.ToLowerInvariant() == "rustdesk" && title.ToString() != "RustDesk"; }
     } catch (ArgumentException) { }
+    Log("окно: " + name + (active ? " (сеанс)" : ""));
+    try {
+      if (active && !was) { WindowsGestures.Disable(); Log("жесты Windows отключены"); }
+      if (!active && was) { recognizer.End(); expected = 0; if (WindowsGestures.Restore()) Log("жесты Windows возвращены"); }
+    } catch (Exception e) { Log("жесты Windows: " + e.Message); }
     return active;
   }
 
@@ -189,7 +244,10 @@ class Program : Form {
   }
 
   /// <summary>Адрес Mac берётся из файла mac.txt рядом с программой</summary>
-  [STAThread] static void Main() {
+  [STAThread] static void Main(string[] args) {
+    // После аварийного завершения сначала возвращаем настройки пользователя
+    WindowsGestures.Restore();
+    if (args.Length > 0 && args[0] == "--restore") return;
     bool first; using (new Mutex(true, "RdGestures", out first)) {
       if (!first) return;
       try { Application.Run(new Program(File.ReadAllText(Path.Combine(Dir, "mac.txt")).Trim())); } catch (Exception e) { Log("ошибка: " + e); }

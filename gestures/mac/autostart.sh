@@ -6,7 +6,7 @@ PLIST="$HOME/Library/LaunchAgents/$NAME.plist"; LOG="$HOME/Library/Logs/mac-gest
 case "$1" in
   on)
     mkdir -p "$(dirname "$BIN")" "$(dirname "$PLIST")"
-    clang -O2 -fobjc-arc -framework Foundation -framework ApplicationServices "$DIR/mac-gestures.m" -o "$BIN.new" || exit 1
+    clang -O2 -fobjc-arc -framework Foundation -framework AppKit "$DIR/mac-gestures.m" -o "$BIN.new" || exit 1
     codesign -s - -f -i "$NAME" "$BIN.new" 2>/dev/null
     launchctl bootout "$DOMAIN/$NAME" 2>/dev/null; sleep 1; mv "$BIN.new" "$BIN"
     cat > "$PLIST" <<X

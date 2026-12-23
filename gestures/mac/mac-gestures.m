@@ -1,6 +1,6 @@
 // Приёмник жестов: получает команды с ноутбука по Tailscale и повторяет их на Mac.
 #import <Foundation/Foundation.h>
-#import <ApplicationServices/ApplicationServices.h>
+#import <AppKit/AppKit.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <sys/socket.h>
@@ -40,7 +40,7 @@ static void appStep(int direction) {
 /** Заканчивает выбор программы и отпускает Cmd */
 static void appEnd(void) { if (switching) { key(kCmd, false, 0); switching = false; } }
 
-static bool zooming = false;
+static bool zooming = false; static double zoomSum = 0; static int zoomCount = 0;
 /** Отправляет системный жест масштаба. phase: 1 — начало, 2 — изменение, 4 — конец */
 static void magnify(double delta, int phase) {
   // Полей жеста нет в открытых заголовках: 110 — вид (8 = масштаб), 113 — величина, 132 — фаза
@@ -51,8 +51,14 @@ static void magnify(double delta, int phase) {
   CGEventSetIntegerValueField(e, 132, phase);
   CGEventPost(kCGSessionEventTap, e); CFRelease(e);
 }
+/** Имя активной программы для журнала */
+static NSString *frontmostApp(void) {
+  // Без цикла событий NSWorkspace отдаёт устаревшее значение, поэтому сначала обрабатываем накопившееся
+  CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
+  return NSWorkspace.sharedWorkspace.frontmostApplication.localizedName ?: @"?";
+}
 /** Заканчивает масштабирование */
-static void zoomEnd(void) { if (zooming) { magnify(0, 4); zooming = false; } }
+static void zoomEnd(void) { if (zooming) { magnify(0, 4); zooming = false; say(@"масштаб: шагов %d, всего %+.2f, программа %@", zoomCount, zoomSum, frontmostApp()); zoomCount = 0; zoomSum = 0; } }
 
 /** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right */
 static void handle(NSArray<NSString *> *p) {
@@ -62,14 +68,14 @@ static void handle(NSArray<NSString *> *p) {
     if (!zooming) { magnify(0, 1); zooming = true; }
     double d = v.doubleValue;
     // Отсекаем испорченные значения: один кадр не может менять масштаб больше чем на треть
-    if (![v isEqual:@"b"] && isfinite(d) && fabs(d) < 0.34) magnify(d, 2);
+    if (![v isEqual:@"b"] && isfinite(d) && fabs(d) < 0.34) { magnify(d, 2); zoomSum += d; zoomCount++; }
   } else if ([c isEqual:@"t"]) {
     if ([v isEqual:@"e"]) appEnd(); else appStep(v.intValue < 0 ? -1 : 1);
   } else if ([c isEqual:@"s"]) {
     NSNumber *k = @{@"up": @(kUp), @"down": @(kDown), @"left": @(kLeft), @"right": @(kRight)}[v];
     if (k) controlArrow(k.unsignedShortValue);
   } else return;
-  if (![c isEqual:@"z"] || [v isEqual:@"b"]) say(@"жест %@ %@", c, v);
+  if (![c isEqual:@"z"] || [v isEqual:@"b"]) say(@"жест %@ %@, программа %@", c, v, frontmostApp());
 }
 
 /** Адрес этого Mac в Tailscale (100.64.0.0/10), 0 — не найден */
@@ -114,7 +120,7 @@ int main(void) { @autoreleasepool {
       if (tailscaleAddress() != address) return 1;
       continue;
     }
-    if (!allowed(from.sin_addr)) continue;
+    if (!allowed(from.sin_addr)) { say(@"чужой адрес %s, пропускаю", inet_ntoa(from.sin_addr)); continue; }
     buf[r] = 0;
     NSArray *p = [@(buf) ?: @"" componentsSeparatedByString:@" "];
     // Номер растёт с каждой командой: опоздавшие и повторные отбрасываем
