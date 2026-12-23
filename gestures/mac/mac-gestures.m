@@ -8,7 +8,7 @@
 
 static const int kPort = 21190;
 // Коды клавиш macOS
-enum { kTab = 48, kCmd = 55, kShift = 56, kLeft = 123, kRight = 124, kDown = 125, kUp = 126 };
+enum { kTab = 48, kSpace = 49, kCmd = 55, kShift = 56, kLeft = 123, kRight = 124, kDown = 125, kUp = 126 };
 
 /** Печатает строку с временем */
 static void say(NSString *format, ...) {
@@ -157,13 +157,33 @@ static bool altTabKey(CGEventType type, CGEventRef e) {
   return true;
 }
 
+/** Нажимает Cmd+пробел: этим сочетанием macOS меняет раскладку. Cmd нажимаем и отпускаем отдельно, чтобы он не остался зажатым */
+static void nextLayout(void) {
+  key(kCmd, true, kCGEventFlagMaskCommand);
+  key(kSpace, true, kCGEventFlagMaskCommand); key(kSpace, false, kCGEventFlagMaskCommand);
+  key(kCmd, false, 0);
+}
+
+/** Меняет раскладку по Alt+пробел с ноутбука, как скрипт владельца в Windows. true — событие забрали */
+static bool altSpaceKey(CGEventType type, CGEventRef e) {
+  // Забрали нажатие — забираем и отпускание, даже если Alt отпустили раньше пробела
+  static bool held = false;
+  if (type == kCGEventFlagsChanged || CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode) != kSpace) return false;
+  if (type == kCGEventKeyUp) { bool ours = held; held = false; return ours; }
+  CGEventFlags f = CGEventGetFlags(e);
+  // Автоповтор удержанного пробела раскладку не меняет
+  if (held) return true;
+  if (!(altDown || (f & kCGEventFlagMaskAlternate)) || (f & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift))) return false;
+  held = true; nextLayout(); say(@"Alt+пробел с ноутбука: меняю раскладку"); return true;
+}
+
 static CFMachPortRef tap = NULL;
-/** Разбирает ввод от RustDesk: Alt+Tab переводит в Cmd+Tab, а прокрутку тачпадом убирает, пока её делаем мы */
+/** Разбирает ввод от RustDesk: Alt+Tab переводит в Cmd+Tab, Alt+пробел — в смену раскладки, а прокрутку тачпадом убирает, пока её делаем мы */
 static CGEventRef onInput(CGEventTapProxy p, CGEventType type, CGEventRef e, void *u) {
   // Система отключает перехват, если он однажды ответил медленно
   if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { CGEventTapEnable(tap, true); return e; }
   // Клавиши меняем только у RustDesk: клавиатура самого Mac работает как обычно
-  if (type != kCGEventScrollWheel) return isRustDesk((pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID)) && altTabKey(type, e) ? NULL : e;
+  if (type != kCGEventScrollWheel) return isRustDesk((pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID)) && (altTabKey(type, e) || altSpaceKey(type, e)) ? NULL : e;
   // Колесо мыши не трогаем: у него этот признак равен нулю
   if (!CGEventGetIntegerValueField(e, kCGScrollWheelEventIsContinuous)) return e;
   if (now() - touchTime > 5) return e;
@@ -285,6 +305,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     for (int i = 0; i < 2; i++) { controlArrow(kUp); usleep(900000); say(@"зажато после свайпа: %llx", (unsigned long long)stuckFlags()); }
     return 0;
   }
+  // Меняем раскладку туда и обратно: какая включена, смотрят снаружи
+  if (argc > 1 && !strcmp(argv[1], "--test-layout")) { for (int i = 0; i < 2; i++) { nextLayout(); say(@"раскладка: нажал"); usleep(700000); } return 0; }
   // Прошлый запуск мог оставить Fn зажатым
   if (stuckFlags() & kCGEventFlagMaskSecondaryFn) { releaseFlags(); usleep(100000); say(@"Fn был зажат, после отпускания: %llx", (unsigned long long)stuckFlags()); }
   if (argc > 1 && !strcmp(argv[1], "--test")) { for (int i = 0; i < 4; i++) measure(i % 2); return 0; }
