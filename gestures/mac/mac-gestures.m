@@ -31,15 +31,16 @@ static void controlArrow(CGKeyCode code) {
   key(code, true, f); key(code, false, f);
 }
 
-static bool switching = false;
+static bool switching = false; static int switchSteps = 0;
 /** Шаг по списку программ: Cmd держим зажатым до конца жеста, как при обычном Cmd+Tab */
 static void appStep(int direction) {
   if (!switching) { key(kCmd, true, kCGEventFlagMaskCommand); switching = true; }
+  switchSteps++;
   CGEventFlags f = kCGEventFlagMaskCommand | (direction < 0 ? kCGEventFlagMaskShift : 0);
   key(kTab, true, f); key(kTab, false, f);
 }
 /** Заканчивает выбор программы и отпускает Cmd */
-static void appEnd(void) { if (switching) { key(kCmd, false, 0); switching = false; } }
+static void appEnd(void) { if (switching) { key(kCmd, false, 0); switching = false; say(@"список программ: шагов %d", switchSteps); switchSteps = 0; } }
 
 static bool zooming = false; static double zoomSum = 0; static int zoomCount = 0;
 /** Отправляет системный жест масштаба. phase: 1 — начало, 2 — изменение, 4 — конец */

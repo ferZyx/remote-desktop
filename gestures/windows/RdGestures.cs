@@ -95,7 +95,7 @@ static class WindowsActions {
 /// <summary>Распознаёт жесты по кадрам касаний; размеры — в долях ширины тачпада</summary>
 class Recognizer {
   // Пороги подобраны по журналу: обычный свайп владельца — 0,05–0,06, дрожание пальцев — до 0,01
-  const double First = 0.02, Step = 0.035, RowStep = 0.05, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
+  const double First = 0.02, Step = 0.045, RowStep = 0.06, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
   /// <summary>Какие жесты выключены в Windows и достаются нам; включённые она выполняет сама</summary>
   public bool Three = true, FourOn = true;
   readonly Action<string, string> send; readonly Action<string> log;
@@ -132,7 +132,7 @@ class Recognizer {
       if (most == 2) { startGap = lastGap = Gap(t); send("p", "h"); }
       return;
     }
-    x += dx; y += dy; sumX += dx; sumY += dy;
+    x += dx; y += dy; sumX += Math.Abs(dx); sumY += Math.Abs(dy);
     if (most == 2) { if (t.Count == 2) Two(t, dx, dy, same); }
     else if (apps) Apps(dx, dy);
     else if (done) return;
@@ -148,12 +148,12 @@ class Recognizer {
 
   /// <summary>Листает список программ: быстрое движение проходит больше, медленное остаётся точным</summary>
   void Apps(double dx, double dy) {
-    x += dx * Boost(dx); y += dy * Boost(dy) * 0.5;
+    x += dx * Gain(dx); y += dy;
     while (Math.Abs(x) >= Step) { int d = Math.Sign(x); send("t", d > 0 ? "1" : "-1"); x -= d * Step; y = 0; steps++; }
     while (Math.Abs(y) >= RowStep) { int d = Math.Sign(y); send("t", d > 0 ? "down" : "up"); y -= d * RowStep; x = 0; steps++; }
   }
-  /// <summary>Добавка к движению от скорости: 0 для медленного, до 2 для быстрого</summary>
-  static double Boost(double d) { return Math.Min(2, Math.Abs(d) / 0.004); }
+  /// <summary>Множитель от скорости: 1 для медленного движения, до 1,6 для быстрого</summary>
+  static double Gain(double d) { return 1 + Math.Min(0.6, Math.Abs(d) / 0.015); }
 
   /// <summary>Два пальца: прокрутка или щипок, что началось первым</summary>
   void Two(List<Touch> t, double dx, double dy, bool same) {
