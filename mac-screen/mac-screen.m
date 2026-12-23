@@ -2,6 +2,10 @@
 // Использует недокументированные функции macOS, после обновления системы может перестать работать.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <mach-o/dyld.h>
 
 // Объявления закрытых классов CoreGraphics
 @interface CGVirtualDisplayMode : NSObject
@@ -100,24 +104,29 @@ static volatile sig_atomic_t stopped = 0;
 /** Обработчик сигналов: только просит основной цикл завершиться */
 static void onSignal(int s) { stopped = 1; }
 
-/** Команды: state | restore | run <секунды> [--keep-monitor] */
-int main(int argc, const char **argv) { @autoreleasepool {
-  NSString *cmd = argc > 1 ? @(argv[1]) : @"";
-  if ([cmd isEqual:@"state"]) { printState(); return 0; }
-  if ([cmd isEqual:@"restore"]) {
-    CGDirectDisplayID d = findMonitor();
-    if (!d) d = (CGDirectDisplayID)[[NSString stringWithContentsOfFile:idFile() encoding:NSUTF8StringEncoding error:nil] intValue];
-    if (!d) { say(@"номер монитора неизвестен"); return 1; }
-    bool ok = setMonitor(d, true, kCGConfigurePermanently); pump(2); printState(); return ok && findMonitor() ? 0 : 1;
-  }
-  double seconds = argc > 2 ? atof(argv[2]) : 0;
-  if (![cmd isEqual:@"run"] || seconds <= 0) { say(@"использование: mac-screen state | restore | run <секунды> [--keep-monitor]"); return 1; }
-  bool keep = argc > 3 && !strcmp(argv[3], "--keep-monitor");
+/** Возвращает монитор по сохранённому номеру, даже если его нет в списке дисплеев */
+static bool restoreMonitor(void) {
+  CGDirectDisplayID d = findMonitor();
+  if (!d) d = (CGDirectDisplayID)[[NSString stringWithContentsOfFile:idFile() encoding:NSUTF8StringEncoding error:nil] intValue];
+  if (!d) { say(@"номер монитора неизвестен"); return false; }
+  setMonitor(d, true, kCGConfigurePermanently); pump(2);
+  return findMonitor() != 0;
+}
 
+/** Коротко подключается к RustDesk на этом же Mac: при новом соединении он перечитывает размер экрана */
+static void pokeRustDesk(void) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return;
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(21118), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int r = connect(fd, (struct sockaddr *)&a, sizeof a); close(fd);
+  say(@"толкнул RustDesk: %@", r == 0 ? @"ок" : @"порт закрыт");
+}
+
+/** Режим экрана под ноутбук. seconds = 0 — без ограничения; child — завершиться вместе с родителем */
+static int runMode(double seconds, bool keep, bool child) {
   CGDirectDisplayID monitor = findMonitor();
   if (!monitor) { say(@"монитор не найден, ничего не меняю"); return 1; }
   [[NSString stringWithFormat:@"%u", monitor] writeToFile:idFile() atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  signal(SIGTERM, onSignal); signal(SIGINT, onSignal); signal(SIGHUP, onSignal);
+  pid_t parent = getppid();
 
   CGVirtualDisplay *v = createDisplay();
   if (!v) { say(@"виртуальный экран не создался, ничего не меняю"); return 1; }
@@ -127,13 +136,115 @@ int main(int argc, const char **argv) { @autoreleasepool {
   // Монитор отключаем, только когда виртуальный экран точно работает: без экранов остаться нельзя
   if (!keep && !setMonitor(monitor, false, kCGConfigureForAppOnly)) { setMonitor(monitor, true, kCGConfigureForAppOnly); return 1; }
 
-  // Следим, не включил ли монитор кто-то другой
-  bool was = keep; NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
-  while (!stopped && end.timeIntervalSinceNow > 0) {
-    pump(0.25); bool now = findMonitor() != 0;
-    if (now != was) { say(@"монитор %@", now ? @"ВЕРНУЛСЯ САМ" : @"пропал из списка"); printState(); was = now; }
+  NSDate *start = [NSDate date]; bool poked = false, returned = false;
+  while (!stopped && (seconds <= 0 || -start.timeIntervalSinceNow < seconds)) {
+    pump(0.25);
+    // Родитель умер: следить за подключением некому, поэтому возвращаем монитор
+    if (child && getppid() != parent) { say(@"родитель завершился"); break; }
+    double age = -start.timeIntervalSinceNow;
+    if (!poked && age > 2) { pokeRustDesk(); poked = true; }
+    // Монитор включил кто-то другой (пользователь или BetterDisplay): не спорим и выходим
+    if (!keep && age > 1 && findMonitor()) { say(@"монитор включён извне"); returned = true; break; }
   }
   if (!keep) { setMonitor(monitor, true, kCGConfigureForAppOnly); pump(2); }
   say(@"конец"); printState();
-  (void)v; return 0;
+  (void)v; return returned ? 3 : 0;
+}
+
+/** Запускает программу и возвращает её вывод */
+static NSString *output(NSString *path, NSArray *args) {
+  NSTask *t = [NSTask new]; NSPipe *p = [NSPipe pipe];
+  t.executableURL = [NSURL fileURLWithPath:path]; t.arguments = args; t.standardOutput = p; t.standardError = NSFileHandle.fileHandleWithNullDevice;
+  if (![t launchAndReturnError:nil]) return @"";
+  NSData *d = [p.fileHandleForReading readDataToEndOfFile]; [t waitUntilExit];
+  return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+/** Адреса ноутбуков, по одному в строке; файл перечитывается при каждой проверке */
+static NSString *laptopsFile(void) {
+  const char *e = getenv("MAC_SCREEN_LAPTOPS");
+  return e ? @(e) : [NSHomeDirectory() stringByAppendingPathComponent:@".config/mac-screen/laptops"];
+}
+
+/** Проверяет, управляет ли сейчас ноутбук этим Mac */
+static bool laptopConnected(void) {
+  // Смотрим только серверный процесс: у остальных бывают исходящие сеансы с Mac на ноутбук
+  NSString *pids = [output(@"/usr/bin/pgrep", @[@"-f", @"MacOS/RustDesk --server"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (!pids.length) return false;
+  NSString *list = output(@"/usr/sbin/lsof", @[@"-nP", @"-a", @"-p", [pids stringByReplacingOccurrencesOfString:@"\n" withString:@","], @"-iTCP", @"-sTCP:ESTABLISHED", @"-Fn"]);
+  NSString *ips = [NSString stringWithContentsOfFile:laptopsFile() encoding:NSUTF8StringEncoding error:nil] ?: @"";
+  for (NSString *line in [ips componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+    NSString *ip = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (ip.length && ![ip hasPrefix:@"#"] && [list containsString:[NSString stringWithFormat:@"->%@:", ip]]) return true;
+  }
+  return false;
+}
+
+/** Запускает режим экрана отдельным процессом: если он упадёт, монитор вернёт родитель */
+static pid_t startChild(bool keep) {
+  char path[4096]; uint32_t n = sizeof path; if (_NSGetExecutablePath(path, &n)) return -1;
+  pid_t pid = fork();
+  if (pid == 0) { execl(path, path, "run", "0", "--child", keep ? "--keep-monitor" : NULL, NULL); _exit(127); }
+  return pid;
+}
+
+/** Останавливает режим экрана; если процесс завис, завершает его принудительно */
+static void stopChild(pid_t pid) {
+  kill(pid, SIGTERM);
+  for (int i = 0; i < 40; i++) { if (waitpid(pid, NULL, WNOHANG) == pid) return; pump(0.25); }
+  say(@"процесс завис, завершаю принудительно"); kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+}
+
+/** Следит за подключением ноутбука и переключает экраны. max = 0 — без ограничения */
+static int watchMode(double max, double grace, bool keep) {
+  say(@"слежу за подключениями, пауза перед возвратом %.0f с", grace);
+  // Прошлый запуск мог оборваться с отключённым монитором
+  if (!findMonitor()) { say(@"монитора нет, возвращаю"); restoreMonitor(); }
+  pid_t child = 0; int seen = 0; bool skip = false; NSDate *start = [NSDate date], *last = nil;
+  while (!stopped && (max <= 0 || -start.timeIntervalSinceNow < max)) {
+    bool on = laptopConnected();
+    seen = on ? seen + 1 : 0; if (on) last = [NSDate date];
+    if (child) {
+      int st = 0;
+      if (waitpid(child, &st, WNOHANG) == child) {
+        say(@"режим завершился сам, статус %d", st); child = 0; skip = true;
+        if (!findMonitor()) { say(@"монитора нет, возвращаю"); say(@"монитор %@", restoreMonitor() ? @"вернулся" : @"НЕ ВЕРНУЛСЯ"); }
+      } else if (!on && -last.timeIntervalSinceNow > grace) {
+        say(@"ноутбук отключился"); stopChild(child); child = 0;
+        if (!findMonitor()) restoreMonitor();
+      }
+    // Две проверки подряд отсекают случайные короткие соединения
+    } else if (seen >= 2 && !skip) { say(@"ноутбук подключился"); child = startChild(keep); if (child < 0) child = 0; }
+    // После сбоя не включаем режим повторно, пока ноутбук не переподключится
+    if (!on && !child) skip = false;
+    pump(2);
+  }
+  if (child) stopChild(child);
+  if (!findMonitor()) restoreMonitor();
+  say(@"слежение остановлено"); return 0;
+}
+
+/** Ищет числовой параметр вида --имя число */
+static double number(int argc, const char **argv, const char *name, double def) {
+  for (int i = 1; i < argc - 1; i++) if (!strcmp(argv[i], name)) return atof(argv[i + 1]);
+  return def;
+}
+/** Проверяет, передан ли флаг */
+static bool flag(int argc, const char **argv, const char *name) {
+  for (int i = 1; i < argc; i++) if (!strcmp(argv[i], name)) return true;
+  return false;
+}
+
+/** Команды: state | restore | connected | run <секунды> | watch [--max с] [--grace с]; флаг --keep-monitor не трогает монитор */
+int main(int argc, const char **argv) { @autoreleasepool {
+  NSString *cmd = argc > 1 ? @(argv[1]) : @"";
+  bool keep = flag(argc, argv, "--keep-monitor"), child = flag(argc, argv, "--child");
+  signal(SIGTERM, onSignal); signal(SIGINT, onSignal); signal(SIGHUP, onSignal);
+  if ([cmd isEqual:@"state"]) { printState(); return 0; }
+  if ([cmd isEqual:@"restore"]) { bool ok = restoreMonitor(); printState(); return ok ? 0 : 1; }
+  if ([cmd isEqual:@"connected"]) { bool on = laptopConnected(); say(@"ноутбук %@", on ? @"подключён" : @"не подключён"); return on ? 0 : 1; }
+  if ([cmd isEqual:@"watch"]) return watchMode(number(argc, argv, "--max", 0), number(argc, argv, "--grace", 30), keep);
+  double seconds = argc > 2 ? atof(argv[2]) : 0;
+  if ([cmd isEqual:@"run"] && (seconds > 0 || child)) return runMode(seconds, keep, child);
+  say(@"использование: mac-screen state | restore | connected | run <секунды> | watch [--max с] [--grace с] [--keep-monitor]"); return 1;
 } }
