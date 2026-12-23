@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 /// <summary>Одно касание тачпада</summary>
 struct Touch { public int Id; public double X, Y; }
@@ -92,6 +93,10 @@ static class WindowsActions {
 
 /// <summary>Распознаёт жесты по кадрам касаний; размеры — в долях ширины тачпада</summary>
 class Recognizer {
+  // Пороги подобраны по журналу: обычный свайп владельца — 0,05–0,06 ширины тачпада, дрожание пальцев — до 0,01
+  const double First = 0.025, Step = 0.045, Vertical = 0.04, Four = 0.04, Pinch = 0.025;
+  /// <summary>Какие жесты выключены в Windows и достаются нам; включённые она выполняет сама</summary>
+  public bool Three = true, FourOn = true;
   readonly Action<string, string> send; readonly Action<string> log;
   int most; public int Seen { get { return frames; } } double farX, farY, farGap; int frames;
   Dictionary<int, Touch> start = new Dictionary<int, Touch>();
@@ -132,13 +137,13 @@ class Recognizer {
     if (t.Count == 2 && !done) {
       double gap = Gap(t), change = Math.Abs(gap - startGap); farGap = Math.Max(farGap, change);
       // Щипок — это когда пальцы расходятся заметнее, чем сдвигаются вместе
-      if (!zoom && change > 0.05 && change > 1.5 * Math.Sqrt(dx * dx + dy * dy)) { zoom = true; lastGap = gap; send("z", "b"); }
+      if (!zoom && change > Pinch && change > 1.5 * Math.Sqrt(dx * dx + dy * dy)) { zoom = true; lastGap = gap; send("z", "b"); }
       else if (zoom && gap > 0.01 && Math.Abs(gap / lastGap - 1) > 0.002) { send("z", (gap / lastGap - 1).ToString("F4", CultureInfo.InvariantCulture)); lastGap = gap; }
-    } else if (t.Count == 3 && !done) {
-      if (!apps && Math.Abs(dy) > 0.08 && Math.Abs(dy) > Math.Abs(dx)) { done = true; send("s", dy < 0 ? "up" : "down"); }
-      // Первый шаг по программам, дальше — ещё шаг на каждые 9% ширины
-      else if (Math.Abs(dx - stepX) > (apps ? 0.09 : 0.07) && (apps || Math.Abs(dx) > Math.Abs(dy))) { apps = true; send("t", dx > stepX ? "1" : "-1"); stepX = dx; }
-    } else if (t.Count >= 4 && !done && Math.Max(Math.Abs(dx), Math.Abs(dy)) > 0.08) {
+    } else if (t.Count == 3 && Three && !done) {
+      if (!apps && Math.Abs(dy) > Vertical && Math.Abs(dy) > Math.Abs(dx)) { done = true; send("s", dy < 0 ? "up" : "down"); }
+      // Первый шаг по программам, дальше — ещё шаг на каждые 4,5% ширины
+      else if (Math.Abs(dx - stepX) > (apps ? Step : First) && (apps || Math.Abs(dx) > Math.Abs(dy))) { apps = true; send("t", dx > stepX ? "1" : "-1"); stepX = dx; }
+    } else if (t.Count >= 4 && FourOn && !done && Math.Max(Math.Abs(dx), Math.Abs(dy)) > Four) {
       done = true;
       // Столы едут за пальцами, так принято и на Mac, и в Windows
       if (Math.Abs(dx) > Math.Abs(dy)) send("s", dx < 0 ? "right" : "left"); else send("s", dy < 0 ? "up" : "down");
@@ -196,6 +201,12 @@ class Program : Form {
   /// <summary>Окно остаётся скрытым</summary>
   protected override void SetVisibleCore(bool value) { base.SetVisibleCore(false); }
 
+  /// <summary>Выключен ли жест в настройках Windows: иначе он сработал бы дважды</summary>
+  static bool Off(string name) {
+    object v = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad", name, null);
+    return v is int && (int)v == 0;
+  }
+
   /// <summary>Проверяет, что впереди окно сеанса RustDesk, а не его главное окно</summary>
   bool SessionActive() {
     IntPtr w = GetForegroundWindow(); if (w == lastWindow) return active;
@@ -213,7 +224,7 @@ class Program : Form {
   /// <summary>Разбирает системное сообщение с отчётами тачпада</summary>
   void OnRaw(IntPtr handle) {
     // Куда идёт жест, решаем в его начале: список окон Alt+Tab сам становится передним окном
-    if (recognizer.Seen == 0) toMac = SessionActive();
+    if (recognizer.Seen == 0) { toMac = SessionActive(); recognizer.Three = Off("ThreeFingerSlideEnabled"); recognizer.FourOn = Off("FourFingerSlideEnabled"); }
     uint size = 0; GetRawInputData(handle, 0x10000003, null, ref size, 24);
     var raw = new byte[size]; if (GetRawInputData(handle, 0x10000003, raw, ref size, 24) != size || BitConverter.ToInt32(raw, 0) != 2) return;
     IntPtr id = (IntPtr)BitConverter.ToInt64(raw, 8); Hid.Device d;
@@ -234,6 +245,8 @@ class Program : Form {
   [STAThread] static void Main() {
     bool first; using (new Mutex(true, "RdGestures", out first)) {
       if (!first) return;
+      // Планировщик Windows запускает задачи с пониженным приоритетом, для жестов это заметная задержка
+      using (var me = Process.GetCurrentProcess()) me.PriorityClass = ProcessPriorityClass.High;
       try { Application.Run(new Program(File.ReadAllText(Path.Combine(Dir, "mac.txt")).Trim())); } catch (Exception e) { Log("ошибка: " + e); }
     }
   }
