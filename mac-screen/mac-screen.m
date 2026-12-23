@@ -29,9 +29,12 @@
 // Закрытая функция: включает или отключает дисплей
 extern CGError CGSConfigureDisplayEnabled(CGDisplayConfigRef c, CGDirectDisplayID d, bool on);
 
-// Физический монитор MG34WQ180 и размер экрана MateBook
+// Физический монитор MG34WQ180
 static const uint32_t kMonitorVendor = 13924, kMonitorModel = 13312;
-static const unsigned kWidth = 2880, kHeight = 1920;
+// Ширины интерфейса с пропорциями MateBook 3:2; пикселей всегда вдвое больше. 1440 — точка в точку с его экраном
+static const unsigned kWidths[] = {1440, 1620, 1800, 1920};
+static const unsigned kDefaultWidth = 1800;
+static const double kRefresh = 120;
 
 /** Печатает строку с точным временем */
 static void say(NSString *format, ...) {
@@ -57,9 +60,9 @@ static void printState(void) {
   CGDirectDisplayID ids[16]; uint32_t n = 0; CGGetOnlineDisplayList(16, ids, &n);
   for (uint32_t i = 0; i < n; i++) {
     CGDisplayModeRef m = CGDisplayCopyDisplayMode(ids[i]); CGRect b = CGDisplayBounds(ids[i]);
-    say(@"дисплей %u%@ active=%d main=%d место=(%.0f,%.0f) %zux%zu пиксели=%zux%zu", ids[i], ids[i] == findMonitor() ? @" [монитор]" : @"",
+    say(@"дисплей %u%@ active=%d main=%d место=(%.0f,%.0f) %zux%zu пиксели=%zux%zu %.0f Гц", ids[i], ids[i] == findMonitor() ? @" [монитор]" : @"",
         CGDisplayIsActive(ids[i]), CGDisplayIsMain(ids[i]), b.origin.x, b.origin.y,
-        CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m), CGDisplayModeGetPixelWidth(m), CGDisplayModeGetPixelHeight(m));
+        CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m), CGDisplayModeGetPixelWidth(m), CGDisplayModeGetPixelHeight(m), CGDisplayModeGetRefreshRate(m));
     CGDisplayModeRelease(m);
   }
 }
@@ -72,26 +75,38 @@ static bool setMonitor(CGDirectDisplayID d, bool on, CGConfigureOption option) {
   return a == kCGErrorSuccess && b == kCGErrorSuccess;
 }
 
+/** Ширина интерфейса из ~/.config/mac-screen/width; чем больше число, тем мельче интерфейс */
+static unsigned uiWidth(void) {
+  NSString *f = [NSHomeDirectory() stringByAppendingPathComponent:@".config/mac-screen/width"];
+  unsigned w = (unsigned)[[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] intValue];
+  for (unsigned i = 0; i < sizeof kWidths / sizeof *kWidths; i++) if (kWidths[i] == w) return w;
+  return kDefaultWidth;
+}
+
 /** Создаёт виртуальный дисплей; он существует, пока жив возвращённый объект */
 static CGVirtualDisplay *createDisplay(void) {
   CGVirtualDisplayDescriptor *d = [CGVirtualDisplayDescriptor new];
   d.queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-  d.name = @"Laptop"; d.maxPixelsWide = kWidth; d.maxPixelsHigh = kHeight;
+  d.name = @"Laptop"; d.maxPixelsWide = 3840; d.maxPixelsHigh = 2560;
   d.sizeInMillimeters = CGSizeMake(300, 200); d.vendorID = 0x1234; d.productID = 0x2880; d.serialNum = 1;
   CGVirtualDisplay *v = [[CGVirtualDisplay alloc] initWithDescriptor:d];
   CGVirtualDisplaySettings *s = [CGVirtualDisplaySettings new];
   s.hiDPI = 1;
-  s.modes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:kWidth height:kHeight refreshRate:60],
-               [[CGVirtualDisplayMode alloc] initWithWidth:kWidth / 2 height:kHeight / 2 refreshRate:60] ];
+  // Для чёткого режима macOS нужны оба размера: интерфейса и вдвое больший в пикселях
+  NSMutableArray *modes = [NSMutableArray array];
+  for (unsigned i = 0; i < sizeof kWidths / sizeof *kWidths; i++)
+    for (unsigned k = 1; k <= 2; k++)
+      [modes addObject:[[CGVirtualDisplayMode alloc] initWithWidth:kWidths[i] * k height:kWidths[i] * k * 2 / 3 refreshRate:kRefresh]];
+  s.modes = modes;
   return v && [v applySettings:s] ? v : nil;
 }
 
 /** Ставит чёткий режим: интерфейс вдвое меньше числа пикселей (как 200% в Windows) */
-static bool setHiDPI(CGDirectDisplayID d) {
+static bool setHiDPI(CGDirectDisplayID d, unsigned width) {
   NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)@{(__bridge id)kCGDisplayShowDuplicateLowResolutionModes: @YES}));
   for (id o in modes) {
     CGDisplayModeRef m = (__bridge CGDisplayModeRef)o;
-    if (CGDisplayModeGetWidth(m) == kWidth / 2 && CGDisplayModeGetPixelWidth(m) == kWidth)
+    if (CGDisplayModeGetWidth(m) == width && CGDisplayModeGetPixelWidth(m) == width * 2)
       return CGDisplaySetDisplayMode(d, m, NULL) == kCGErrorSuccess;
   }
   return false;
@@ -130,6 +145,8 @@ static void pokeRustDesk(void) {
 
 /** Режим экрана под ноутбук. seconds = 0 — без ограничения; child — завершиться вместе с родителем */
 static int runMode(double seconds, bool keep, bool child) {
+  // Сразу после прошлого переключения монитор на мгновение пропадает из списка
+  waitFor(5, ^bool { return findMonitor() != 0; });
   CGDirectDisplayID monitor = findMonitor();
   if (!monitor) { say(@"монитор не найден, ничего не меняю"); return 1; }
   [[NSString stringWithFormat:@"%u", monitor] writeToFile:idFile() atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -137,10 +154,10 @@ static int runMode(double seconds, bool keep, bool child) {
 
   CGVirtualDisplay *v = createDisplay();
   if (!v) { say(@"виртуальный экран не создался, ничего не меняю"); return 1; }
-  CGDirectDisplayID vid = v.displayID;
+  CGDirectDisplayID vid = v.displayID; unsigned width = uiWidth();
   // Ждём ровно столько, сколько нужно macOS, а не фиксированное время
-  bool ok = waitFor(5, ^bool { return CGDisplayIsActive(vid) && setHiDPI(vid); }) &&
-            waitFor(3, ^bool { CGDisplayModeRef m = CGDisplayCopyDisplayMode(vid); size_t w = CGDisplayModeGetPixelWidth(m), l = CGDisplayModeGetWidth(m); CGDisplayModeRelease(m); return w == kWidth && l == kWidth / 2; });
+  bool ok = waitFor(5, ^bool { return CGDisplayIsActive(vid) && setHiDPI(vid, width); }) &&
+            waitFor(3, ^bool { CGDisplayModeRef m = CGDisplayCopyDisplayMode(vid); size_t w = CGDisplayModeGetPixelWidth(m), l = CGDisplayModeGetWidth(m); CGDisplayModeRelease(m); return w == width * 2 && l == width; });
   if (!ok) { say(@"виртуальный экран не готов"); return 1; }
   printState();
   // Монитор отключаем, только когда виртуальный экран точно работает: без экранов остаться нельзя
@@ -210,7 +227,7 @@ static void stopChild(pid_t pid) {
 static int watchMode(double max, double grace, bool keep) {
   say(@"слежу за подключениями, пауза перед возвратом %.0f с", grace);
   // Прошлый запуск мог оборваться с отключённым монитором
-  if (!findMonitor()) { say(@"монитора нет, возвращаю"); restoreMonitor(); }
+  if (!waitFor(2, ^bool { return findMonitor() != 0; })) { say(@"монитора нет, возвращаю"); restoreMonitor(); }
   pid_t child = 0; int seen = 0; bool skip = false; NSDate *start = [NSDate date], *last = nil;
   while (!stopped && (max <= 0 || -start.timeIntervalSinceNow < max)) {
     bool on = laptopConnected();
@@ -222,7 +239,7 @@ static int watchMode(double max, double grace, bool keep) {
         if (!findMonitor()) { say(@"монитора нет, возвращаю"); say(@"монитор %@", restoreMonitor() ? @"вернулся" : @"НЕ ВЕРНУЛСЯ"); }
       } else if (!on && -last.timeIntervalSinceNow > grace) {
         say(@"ноутбук отключился"); stopChild(child); child = 0;
-        if (!findMonitor()) restoreMonitor();
+        if (!waitFor(2, ^bool { return findMonitor() != 0; })) restoreMonitor();
       }
     // Две проверки подряд отсекают случайные короткие соединения
     } else if (seen >= 2 && !skip) { say(@"ноутбук подключился"); child = startChild(keep); if (child < 0) child = 0; }
@@ -231,7 +248,7 @@ static int watchMode(double max, double grace, bool keep) {
     pump(0.5);
   }
   if (child) stopChild(child);
-  if (!findMonitor()) restoreMonitor();
+  if (!waitFor(2, ^bool { return findMonitor() != 0; })) restoreMonitor();
   say(@"слежение остановлено"); return 0;
 }
 
