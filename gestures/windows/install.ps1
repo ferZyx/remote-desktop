@@ -17,7 +17,8 @@ Start-Sleep -Milliseconds 500
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
 # Запуск в сеансе пользователя с обычными правами: касания видны только там
-$user = "$env:USERDOMAIN\$env:USERNAME"
+# Имя берём из текущего входа: по SSH переменная USERDOMAIN содержит рабочую группу, а не компьютер
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName $task -Force -Action (New-ScheduledTaskAction -Execute $exe) -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) -Settings $set | Out-Null
 Start-ScheduledTask -TaskName $task
