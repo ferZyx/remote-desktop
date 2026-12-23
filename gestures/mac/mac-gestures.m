@@ -180,7 +180,16 @@ static void startTap(void) {
   }];
 }
 
-/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e | k k (жест ещё идёт) */
+/** Нажимает мультимедийную клавишу «плей/пауза»: её получает программа, которая играла последней */
+static void playPause(void) {
+  // 16 — код клавиши, 0xA и 0xB — нажата и отпущена
+  for (int state = 0xA; state <= 0xB; state++) {
+    NSEvent *e = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint modifierFlags:state << 8 timestamp:0 windowNumber:0 context:nil subtype:8 data1:(16 << 16) | (state << 8) data2:-1];
+    CGEventPost(kCGHIDEventTap, e.CGEvent);
+  }
+}
+
+/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e | k k (жест ещё идёт) | m play */
 static void handle(NSArray<NSString *> *p) {
   NSString *c = p[1], *v = p[2];
   if ([c isEqual:@"z"]) {
@@ -202,11 +211,14 @@ static void handle(NSArray<NSString *> *p) {
     // Список программ на Mac в одну строку: шаги вверх и вниз пропускаем
     if ([v isEqual:@"up"] || [v isEqual:@"down"]) return;
     if ([v isEqual:@"e"]) appEnd(); else appStep(v.intValue < 0 ? -1 : 1);
+  } else if ([c isEqual:@"m"]) {
+    if (![v isEqual:@"play"]) return;
+    playPause();
   } else if ([c isEqual:@"s"]) {
     NSNumber *k = @{@"up": @(kUp), @"down": @(kDown), @"left": @(kLeft), @"right": @(kRight)}[v];
     if (k) controlArrow(k.unsignedShortValue);
   } else return;
-  if ([c isEqual:@"s"] || [v isEqual:@"b"]) say(@"жест %@ %@, программа %@", c, v, frontmostApp());
+  if ([c isEqual:@"s"] || [c isEqual:@"m"] || [v isEqual:@"b"]) say(@"жест %@ %@, программа %@", c, v, frontmostApp());
 }
 
 /** Адрес этого Mac в Tailscale (100.64.0.0/10), 0 — не найден */

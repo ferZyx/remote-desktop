@@ -116,8 +116,11 @@ class Recognizer {
 
   /// <summary>Заканчивает жест: все пальцы подняты</summary>
   public void End() {
+    // Короткое касание тремя пальцами без движения — нажатие: плей/пауза. Вне сеанса его выполняет сама Windows
+    bool tap = most == 3 && !apps && !done && Environment.TickCount - began < 350 && sumX < 0.03 && sumY < 0.03;
+    if (tap) send("m", "play");
     // Итог касания: по нему видно, чего не хватило до жеста. Одиночные касания не пишем
-    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, путь x {2:F2} y {3:F2}, щипок {4:F2}, шагов {5}, до первого {7} мс, итог {6}", most, frames, sumX, sumY, farGap, steps, zoom ? "щипок" : pan ? "прокрутка" : apps ? "программы" : done ? "свайп" : "нет жеста", firstStep)); firstStep = 0;
+    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, путь x {2:F2} y {3:F2}, щипок {4:F2}, шагов {5}, до первого {7} мс, итог {6}", most, frames, sumX, sumY, farGap, steps, zoom ? "щипок" : pan ? "прокрутка" : apps ? "программы" : done ? "свайп" : tap ? "нажатие" : "нет жеста", firstStep)); firstStep = 0;
     // Конец отправляем трижды: UDP может потерять пакет
     for (int i = 0; i < 3; i++) { if (zoom) send("z", "e"); if (pan) send("p", "e"); if (apps) send("t", "e"); }
     zoom = pan = apps = done = false; most = frames = steps = 0; x = y = sumX = sumY = farGap = 0; last.Clear();
@@ -220,7 +223,7 @@ class Program : Form {
     recognizer = new Recognizer(delegate(string c, string v) {
       if (!toMac) { WindowsActions.Run(c, v); if (c == "s") Log("Windows: " + c + " " + v); return; }
       Send(c, v);
-      if (c == "s" || v == "b") Log("отправлено " + c + " " + v);
+      if (c == "s" || c == "m" || v == "b") Log("отправлено " + c + " " + v);
     }, delegate(string t) { if (toMac || !t.StartsWith("касание: пальцев 2")) Log(t); });
     // Следим за сменой окна сразу, а не при первом касании: Windows решает о жесте в его начале
     // Неподвижные пальцы ничего не присылают, а Mac через 1,5 секунды тишины закрыл бы список программ
