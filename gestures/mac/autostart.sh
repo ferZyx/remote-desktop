@@ -6,6 +6,7 @@ APP="$HOME/Applications/Mac Gestures.app"; BIN="$APP/Contents/MacOS/mac-gestures
 PLIST="$HOME/Library/LaunchAgents/$NAME.plist"; LOG="$HOME/Library/Logs/mac-gestures.log"; DOMAIN="gui/$(id -u)"
 case "$1" in
   on)
+    OLD="$(codesign -d -r- "$APP" 2>/dev/null)"
     mkdir -p "$(dirname "$BIN")" "$(dirname "$PLIST")"
     clang -O2 -fobjc-arc -framework Foundation -framework AppKit "$DIR/mac-gestures.m" -o "$TMP/mac-gestures" || exit 1
     launchctl bootout "$DOMAIN/$NAME" 2>/dev/null; sleep 1
@@ -21,10 +22,15 @@ case "$1" in
 <key>LSUIElement</key><true/>
 </dict></plist>
 X
-    codesign -s - -f "$APP" 2>/dev/null
-    # Право от прошлой сборки к новой не подходит, а запись в списке мешает: убираем её
+    # Подпись сертификатом разработчика не меняется между сборками, и macOS помнит выданное право.
+    # Нет сертификата — подписываем без него, тогда право придётся выдавать после каждой сборки
+    ID="$(security find-identity -v -p codesigning | grep 'Apple Development' | awk '{print $2}' | sort | head -1)"
+    codesign -s "${ID:--}" -f "$APP" 2>/dev/null || codesign -s - -f "$APP" || exit 1
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
-    tccutil reset Accessibility "$NAME" >/dev/null 2>&1
+    # Подпись стала другой: старая запись в списке не подходит и только мешает
+    if [ "$OLD" != "$(codesign -d -r- "$APP" 2>/dev/null)" ]; then
+      tccutil reset Accessibility "$NAME" >/dev/null 2>&1; echo "Включи Mac Gestures в «Универсальном доступе»"
+    fi
     cat > "$PLIST" <<X
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -37,8 +43,7 @@ X
 <key>StandardOutPath</key><string>$LOG</string><key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>
 X
-    launchctl bootstrap "$DOMAIN" "$PLIST" && echo "приёмник включён, журнал: $LOG"
-    echo "После каждой пересборки macOS просит «Универсальный доступ» заново" ;;
+    launchctl bootstrap "$DOMAIN" "$PLIST" && echo "приёмник включён, журнал: $LOG" ;;
   off) launchctl bootout "$DOMAIN/$NAME" 2>/dev/null; rm -f "$PLIST"; echo "приёмник выключен" ;;
   status) launchctl print "$DOMAIN/$NAME" 2>/dev/null | grep -E '^\s*(state|pid) =' || echo "выключен"; tail -8 "$LOG" 2>/dev/null ;;
   *) echo "использование: autostart.sh on | off | status"; exit 1 ;;

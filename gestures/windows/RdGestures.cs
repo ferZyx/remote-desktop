@@ -68,11 +68,11 @@ static class Hid {
 /// <summary>Вне сеанса повторяет стандартные жесты Windows: в её настройках они выключены, чтобы не мешать RustDesk</summary>
 static class WindowsActions {
   [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-  const byte Alt = 0x12, Tab = 0x09, Shift = 0x10, Ctrl = 0x11, Win = 0x5B, Left = 0x25, Right = 0x27, D = 0x44;
+  const byte Alt = 0x12, Tab = 0x09, Shift = 0x10, Ctrl = 0x11, Win = 0x5B, Left = 0x25, Up = 0x26, Right = 0x27, Down = 0x28, D = 0x44;
   static bool switching;
 
   /// <summary>Нажимает или отпускает клавишу</summary>
-  static void Key(byte k, bool down) { bool extended = k == Win || k == Left || k == Right; keybd_event(k, 0, (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero); }
+  static void Key(byte k, bool down) { bool extended = k == Win || (k >= Left && k <= Down); keybd_event(k, 0, (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero); }
 
   /// <summary>Нажимает сочетание клавиш</summary>
   static void Chord(params byte[] keys) { foreach (byte k in keys) Key(k, true); for (int i = keys.Length - 1; i >= 0; i--) Key(keys[i], false); }
@@ -83,7 +83,8 @@ static class WindowsActions {
     else if (c == "t") {
       // Alt держим до конца жеста: тогда можно листать список окон
       if (!switching) { Key(Alt, true); switching = true; }
-      if (v == "1") Chord(Tab); else Chord(Shift, Tab);
+      // Список бывает в несколько строк: вверх и вниз ходим стрелками
+      if (v == "1") Chord(Tab); else if (v == "-1") Chord(Shift, Tab); else Chord(v == "up" ? Up : Down);
     } else if (c == "s") {
       if (v == "up") Chord(Win, Tab); else if (v == "down") Chord(Win, D);
       else Chord(Ctrl, Win, v == "right" ? Right : Left);
@@ -93,61 +94,78 @@ static class WindowsActions {
 
 /// <summary>Распознаёт жесты по кадрам касаний; размеры — в долях ширины тачпада</summary>
 class Recognizer {
-  // Пороги подобраны по журналу: обычный свайп владельца — 0,05–0,06 ширины тачпада, дрожание пальцев — до 0,01
-  const double First = 0.025, Step = 0.045, Vertical = 0.04, Four = 0.04, Pinch = 0.025;
+  // Пороги подобраны по журналу: обычный свайп владельца — 0,05–0,06, дрожание пальцев — до 0,01
+  const double First = 0.02, Step = 0.035, RowStep = 0.05, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
   /// <summary>Какие жесты выключены в Windows и достаются нам; включённые она выполняет сама</summary>
   public bool Three = true, FourOn = true;
   readonly Action<string, string> send; readonly Action<string> log;
-  int most; public int Seen { get { return frames; } } double farX, farY, farGap; int frames;
-  Dictionary<int, Touch> start = new Dictionary<int, Touch>();
-  int fingers; double startGap, lastGap, stepX; bool zoom, apps, done;
+  Dictionary<int, Touch> last = new Dictionary<int, Touch>();
+  int most, frames, steps; double x, y, sumX, sumY, startGap, lastGap, farGap; bool zoom, pan, apps, done;
+  public int Seen { get { return frames; } }
   public Recognizer(Action<string, string> send, Action<string> log) { this.send = send; this.log = log; }
 
-  /// <summary>Заканчивает текущий жест</summary>
+  /// <summary>Заканчивает жест: все пальцы подняты</summary>
   public void End() {
     // Итог касания: по нему видно, чего не хватило до жеста. Одиночные касания не пишем
-    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, сдвиг x {2:F2} y {3:F2}, щипок {4:F2}, итог {5}", most, frames, farX, farY, farGap, zoom ? "щипок" : apps ? "программы" : done ? "свайп" : "нет жеста"));
-    most = frames = 0; farX = farY = farGap = 0;
+    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, путь x {2:F2} y {3:F2}, щипок {4:F2}, шагов {5}, итог {6}", most, frames, sumX, sumY, farGap, steps, zoom ? "щипок" : pan ? "прокрутка" : apps ? "программы" : done ? "свайп" : "нет жеста"));
     // Конец отправляем трижды: UDP может потерять пакет
-    for (int i = 0; i < 3; i++) { if (zoom) send("z", "e"); if (apps) send("t", "e"); }
-    zoom = apps = done = false; fingers = 0; start.Clear();
+    for (int i = 0; i < 3; i++) { if (zoom) send("z", "e"); if (pan) send("p", "e"); if (apps) send("t", "e"); }
+    zoom = pan = apps = done = false; most = frames = steps = 0; x = y = sumX = sumY = farGap = 0; last.Clear();
   }
 
   /// <summary>Расстояние между двумя пальцами</summary>
-  static double Gap(List<Touch> t) { double x = t[0].X - t[1].X, y = t[0].Y - t[1].Y; return Math.Sqrt(x * x + y * y); }
+  static double Gap(List<Touch> t) { double a = t[0].X - t[1].X, b = t[0].Y - t[1].Y; return Math.Sqrt(a * a + b * b); }
 
   /// <summary>Обрабатывает один кадр</summary>
   public void Frame(List<Touch> t) {
     if (t.Count == 0) { End(); return; }
-    most = Math.Max(most, t.Count); frames++;
-    bool same = t.Count == fingers; foreach (var f in t) same = same && start.ContainsKey(f.Id);
-    if (!same) {
-      // Пальцы убирают не одновременно: после жеста тремя не начинаем щипок двумя
-      if (t.Count < fingers && (done || apps || zoom)) { if (zoom) End(); done = true; }
-      bool block = done; bool keep = apps; if (!keep && zoom) End();
-      start.Clear(); foreach (var f in t) start[f.Id] = f;
-      fingers = t.Count; done = block; if (t.Count == 2) startGap = lastGap = Gap(t);
-      stepX = 0; return;
+    frames++;
+    // Сдвиг считаем только по пальцам, которые были и в прошлом кадре: потерянный на миг палец жест не обрывает
+    double dx = 0, dy = 0; int common = 0;
+    foreach (var f in t) { Touch old; if (last.TryGetValue(f.Id, out old)) { dx += f.X - old.X; dy += f.Y - old.Y; common++; } }
+    if (common > 0) { dx /= common; dy /= common; }
+    bool same = common == t.Count && t.Count == last.Count;
+    last.Clear(); foreach (var f in t) last[f.Id] = f;
+    if (t.Count > most) {
+      // Добавился палец: это уже другой жест
+      most = t.Count; x = y = 0; if (!apps && (pan || zoom)) { send(pan ? "p" : "z", "e"); pan = zoom = false; }
+      if (most == 2) { startGap = lastGap = Gap(t); send("p", "h"); }
+      return;
     }
-    double dx = 0, dy = 0;
-    foreach (var f in t) { dx += f.X - start[f.Id].X; dy += f.Y - start[f.Id].Y; }
-    dx /= t.Count; dy /= t.Count;
-    if (Math.Abs(dx) > Math.Abs(farX)) farX = dx; if (Math.Abs(dy) > Math.Abs(farY)) farY = dy;
-
-    if (t.Count == 2 && !done) {
-      double gap = Gap(t), change = Math.Abs(gap - startGap); farGap = Math.Max(farGap, change);
-      // Щипок — это когда пальцы расходятся заметнее, чем сдвигаются вместе
-      if (!zoom && change > Pinch && change > 1.5 * Math.Sqrt(dx * dx + dy * dy)) { zoom = true; lastGap = gap; send("z", "b"); }
-      else if (zoom && gap > 0.01 && Math.Abs(gap / lastGap - 1) > 0.002) { send("z", (gap / lastGap - 1).ToString("F4", CultureInfo.InvariantCulture)); lastGap = gap; }
-    } else if (t.Count == 3 && Three && !done) {
-      if (!apps && Math.Abs(dy) > Vertical && Math.Abs(dy) > Math.Abs(dx)) { done = true; send("s", dy < 0 ? "up" : "down"); }
-      // Первый шаг по программам, дальше — ещё шаг на каждые 4,5% ширины
-      else if (Math.Abs(dx - stepX) > (apps ? Step : First) && (apps || Math.Abs(dx) > Math.Abs(dy))) { apps = true; send("t", dx > stepX ? "1" : "-1"); stepX = dx; }
-    } else if (t.Count >= 4 && FourOn && !done && Math.Max(Math.Abs(dx), Math.Abs(dy)) > Four) {
+    x += dx; y += dy; sumX += dx; sumY += dy;
+    if (most == 2) { if (t.Count == 2) Two(t, dx, dy, same); }
+    else if (apps) Apps(dx, dy);
+    else if (done) return;
+    else if (most == 3 && Three) {
+      if (Math.Abs(y) > Vertical && Math.Abs(y) > Math.Abs(x)) { done = true; send("s", y < 0 ? "up" : "down"); }
+      else if (Math.Abs(x) > First && Math.Abs(x) > Math.Abs(y)) { apps = true; steps++; send("t", x > 0 ? "1" : "-1"); x = y = 0; }
+    } else if (most >= 4 && FourOn && Math.Max(Math.Abs(x), Math.Abs(y)) > Four) {
       done = true;
       // Столы едут за пальцами, так принято и на Mac, и в Windows
-      if (Math.Abs(dx) > Math.Abs(dy)) send("s", dx < 0 ? "right" : "left"); else send("s", dy < 0 ? "up" : "down");
+      if (Math.Abs(x) > Math.Abs(y)) send("s", x < 0 ? "right" : "left"); else send("s", y < 0 ? "up" : "down");
     }
+  }
+
+  /// <summary>Листает список программ: быстрое движение проходит больше, медленное остаётся точным</summary>
+  void Apps(double dx, double dy) {
+    x += dx * Boost(dx); y += dy * Boost(dy) * 0.5;
+    while (Math.Abs(x) >= Step) { int d = Math.Sign(x); send("t", d > 0 ? "1" : "-1"); x -= d * Step; y = 0; steps++; }
+    while (Math.Abs(y) >= RowStep) { int d = Math.Sign(y); send("t", d > 0 ? "down" : "up"); y -= d * RowStep; x = 0; steps++; }
+  }
+  /// <summary>Добавка к движению от скорости: 0 для медленного, до 2 для быстрого</summary>
+  static double Boost(double d) { return Math.Min(2, Math.Abs(d) / 0.004); }
+
+  /// <summary>Два пальца: прокрутка или щипок, что началось первым</summary>
+  void Two(List<Touch> t, double dx, double dy, bool same) {
+    double gap = Gap(t); if (!same) { lastGap = gap; return; }
+    double change = Math.Abs(gap - startGap), moved = Math.Sqrt(x * x + y * y); farGap = Math.Max(farGap, change);
+    if (!zoom && !pan) {
+      // Щипок — это когда пальцы расходятся заметнее, чем сдвигаются вместе
+      if (change > Pinch && change > 1.5 * moved) { zoom = true; lastGap = gap; send("z", "b"); }
+      else if (moved > Pan && moved > change) { pan = true; send("p", "b"); dx = x; dy = y; }
+    }
+    if (zoom && gap > 0.01 && Math.Abs(gap / lastGap - 1) > 0.002) { send("z", (gap / lastGap - 1).ToString("F4", CultureInfo.InvariantCulture)); lastGap = gap; }
+    if (pan && (dx != 0 || dy != 0)) send("p", dx.ToString("F5", CultureInfo.InvariantCulture) + "," + dy.ToString("F5", CultureInfo.InvariantCulture));
   }
 }
 
@@ -182,12 +200,12 @@ class Program : Form {
   Program(string mac) {
     udp.Connect(mac, 21190);
     recognizer = new Recognizer(delegate(string c, string v) {
-      if (!toMac) { WindowsActions.Run(c, v); if (c != "z" && v != "e") Log("Windows: " + c + " " + v); return; }
+      if (!toMac) { WindowsActions.Run(c, v); if (c == "s") Log("Windows: " + c + " " + v); return; }
       // Номер — время в миллисекундах, но всегда больше предыдущего
       number = Math.Max(number + 1, (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000);
       byte[] b = Encoding.ASCII.GetBytes(number + " " + c + " " + v);
       try { udp.Send(b, b.Length); } catch (SocketException e) { Log("отправка: " + e.Message); }
-      if (c != "z" || v == "b") Log("отправлено " + c + " " + v);
+      if (c == "s" || v == "b") Log("отправлено " + c + " " + v);
     }, delegate(string t) { if (toMac || !t.StartsWith("касание: пальцев 2")) Log(t); });
     // Следим за сменой окна сразу, а не при первом касании: Windows решает о жесте в его начале
     onWindow = delegate { SessionActive(); };

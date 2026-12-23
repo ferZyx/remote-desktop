@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <libproc.h>
 #include <sys/socket.h>
 
 static const int kPort = 21190;
@@ -60,7 +61,86 @@ static NSString *frontmostApp(void) {
 /** Заканчивает масштабирование */
 static void zoomEnd(void) { if (zooming) { magnify(0, 4); zooming = false; say(@"масштаб: шагов %d, всего %+.2f, программа %@", zoomCount, zoomSum, frontmostApp()); zoomCount = 0; zoomSum = 0; } }
 
-/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right */
+// Прокрутка двумя пальцами: сколько точек экрана приходится на ширину тачпада
+static const double kPanScale = 1500;
+static bool panning = false, gliding = false;
+static double speedX = 0, speedY = 0, restX = 0, restY = 0, panTime = 0, panSumX = 0, panSumY = 0;
+// Когда ноутбук последний раз касался тачпада двумя пальцами; читает и другой поток
+static _Atomic double touchTime = 0;
+
+/** Секунды с момента загрузки */
+static double now(void) { return CFAbsoluteTimeGetCurrent(); }
+
+/** Отправляет прокрутку. phase — палец на тачпаде (1, 2, 4), momentum — инерция (1, 2, 3) */
+static void scroll(double dx, double dy, int phase, int momentum) {
+  // Дробный остаток переносим дальше, иначе медленная прокрутка не двигается
+  restX += dx; restY += dy; int ix = (int)restX, iy = (int)restY; restX -= ix; restY -= iy;
+  if (!ix && !iy && (phase == 2 || momentum == 2)) return;
+  CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, iy, ix);
+  CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, phase);
+  CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, momentum);
+  CGEventPost(kCGSessionEventTap, e); CFRelease(e);
+}
+
+/** Останавливает инерцию */
+static void glideStop(void) { if (gliding) { scroll(0, 0, 0, 3); gliding = false; } }
+
+/** Палец двигается: быстрое движение прокручивает дальше, как на тачпаде Mac */
+static void panMove(double dx, double dy) {
+  double t = now(), dt = fmin(fmax(t - panTime, 0.004), 0.05); panTime = t;
+  double boost = 1 + fmin(sqrt(dx * dx + dy * dy) / dt / 1.5, 2);
+  double px = dx * kPanScale * boost, py = dy * kPanScale * boost;
+  // Скорость сглаживаем: по ней потом считается инерция
+  speedX += (px / dt - speedX) * 0.35; speedY += (py / dt - speedY) * 0.35;
+  panSumX += px; panSumY += py; scroll(px, py, 2, 0);
+}
+
+/** Пальцы подняты: заканчиваем прокрутку и запускаем инерцию */
+static void panEnd(void) {
+  if (!panning) return;
+  panning = false; scroll(0, 0, 4, 0);
+  say(@"прокрутка: x %+.0f y %+.0f, скорость %.0f, программа %@", panSumX, panSumY, hypot(speedX, speedY), frontmostApp());
+  // Пальцы остановились до отрыва — инерции быть не должно
+  if (now() - panTime < 0.06 && hypot(speedX, speedY) > 150) { gliding = true; panTime = now(); scroll(0, 0, 0, 1); }
+}
+
+/** Один шаг инерции, вызывается около 120 раз в секунду */
+static void glide(void) {
+  double t = now(), dt = t - panTime; if (dt < 0.004) return; panTime = t;
+  double k = exp(-dt * 3.2); speedX *= k; speedY *= k;
+  if (hypot(speedX, speedY) < 25) { glideStop(); return; }
+  scroll(speedX * dt, speedY * dt, 0, 2);
+}
+
+/** Проверяет, что процесс — это RustDesk; ответ запоминает, вопрос задаётся на каждое событие */
+static bool isRustDesk(pid_t pid) {
+  static pid_t known = 0; static bool answer = false;
+  if (pid != known) { char path[PROC_PIDPATHINFO_MAXSIZE] = ""; proc_pidpath(pid, path, sizeof path); known = pid; answer = strstr(path, "RustDesk.app") != NULL; }
+  return answer;
+}
+
+static CFMachPortRef tap = NULL;
+/** Убирает прокрутку тачпадом от RustDesk, пока её делаем мы: иначе она была бы двойной */
+static CGEventRef onScroll(CGEventTapProxy p, CGEventType type, CGEventRef e, void *u) {
+  // Система отключает перехват, если он однажды ответил медленно
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) { CGEventTapEnable(tap, true); return e; }
+  // Колесо мыши не трогаем: у него этот признак равен нулю
+  if (!CGEventGetIntegerValueField(e, kCGScrollWheelEventIsContinuous)) return e;
+  if (now() - touchTime > 5) return e;
+  return isRustDesk((pid_t)CGEventGetIntegerValueField(e, kCGEventSourceUnixProcessID)) ? NULL : e;
+}
+
+/** Держит перехват прокрутки в отдельном потоке */
+static void startTap(void) {
+  [NSThread detachNewThreadWithBlock:^{
+    tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventScrollWheel), onScroll, NULL);
+    if (!tap) { say(@"перехват прокрутки не создан"); return; }
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes); CFRunLoopRun();
+  }];
+}
+
+/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e */
 static void handle(NSArray<NSString *> *p) {
   NSString *c = p[1], *v = p[2];
   if ([c isEqual:@"z"]) {
@@ -69,13 +149,24 @@ static void handle(NSArray<NSString *> *p) {
     double d = v.doubleValue;
     // Отсекаем испорченные значения: один кадр не может менять масштаб больше чем на треть
     if (![v isEqual:@"b"] && isfinite(d) && fabs(d) < 0.34) { magnify(d, 2); zoomSum += d; zoomCount++; }
+  } else if ([c isEqual:@"p"]) {
+    touchTime = now();
+    if ([v isEqual:@"h"]) { glideStop(); return; }
+    if ([v isEqual:@"e"]) { panEnd(); return; }
+    if (!panning) { glideStop(); panning = true; speedX = speedY = restX = restY = panSumX = panSumY = 0; panTime = now(); scroll(0, 0, 1, 0); }
+    NSArray<NSString *> *d = [v componentsSeparatedByString:@","];
+    double x = d.count == 2 ? d[0].doubleValue : 0, y = d.count == 2 ? d[1].doubleValue : 0;
+    if (isfinite(x) && isfinite(y) && fabs(x) < 0.3 && fabs(y) < 0.3 && (x || y)) panMove(x, y);
+    return;
   } else if ([c isEqual:@"t"]) {
+    // Список программ на Mac в одну строку: шаги вверх и вниз пропускаем
+    if ([v isEqual:@"up"] || [v isEqual:@"down"]) return;
     if ([v isEqual:@"e"]) appEnd(); else appStep(v.intValue < 0 ? -1 : 1);
   } else if ([c isEqual:@"s"]) {
     NSNumber *k = @{@"up": @(kUp), @"down": @(kDown), @"left": @(kLeft), @"right": @(kRight)}[v];
     if (k) controlArrow(k.unsignedShortValue);
   } else return;
-  if (![c isEqual:@"z"] || [v isEqual:@"b"]) say(@"жест %@ %@, программа %@", c, v, frontmostApp());
+  if ([c isEqual:@"s"] || [v isEqual:@"b"]) say(@"жест %@ %@, программа %@", c, v, frontmostApp());
 }
 
 /** Адрес этого Mac в Tailscale (100.64.0.0/10), 0 — не найден */
@@ -97,25 +188,37 @@ static bool allowed(struct in_addr a) {
   return [[list componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] containsObject:@(inet_ntoa(a))];
 }
 
+/** Показывать ли запрос права: после перезапусков в ожидании — не чаще раза в 10 минут */
+static bool firstWait(void) {
+  NSString *f = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mac-gestures-asked"];
+  NSDate *d = [NSFileManager.defaultManager attributesOfItemAtPath:f error:nil].fileModificationDate;
+  if (d && -d.timeIntervalSinceNow < 600) return false;
+  [@"" writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil]; return true;
+}
+
 /** Ждёт права на управление и принимает жесты */
 int main(void) { @autoreleasepool {
-  if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt: @YES})) {
-    say(@"жду «Универсальный доступ»"); while (!AXIsProcessTrusted()) sleep(1);
+  if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt: @(firstWait())})) {
+    say(@"жду «Универсальный доступ»"); sleep(10); return 1;
   }
   // Слушаем только адрес Tailscale: из домашней или чужой сети порт недоступен
   in_addr_t address; while (!(address = tailscaleAddress())) sleep(3);
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   struct sockaddr_in me = {.sin_family = AF_INET, .sin_port = htons(kPort), .sin_addr.s_addr = address};
   if (bind(fd, (struct sockaddr *)&me, sizeof me)) { say(@"порт %d занят", kPort); sleep(5); return 1; }
-  struct timeval t = {.tv_usec = 250000}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+  startTap(); bool fast = true;
   say(@"принимаю жесты на %s:%d", inet_ntoa(me.sin_addr), kPort);
   long long last = 0; NSDate *seen = [NSDate date];
   while (true) { @autoreleasepool {
+    // Во время инерции просыпаемся около 120 раз в секунду, в покое — 4 раза
+    if (fast != gliding) { fast = gliding; struct timeval t = {.tv_usec = fast ? 8000 : 250000}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); }
     char buf[128]; struct sockaddr_in from; socklen_t n = sizeof from;
     ssize_t r = recvfrom(fd, buf, sizeof buf - 1, 0, (struct sockaddr *)&from, &n);
+    if (gliding) glide();
     if (r <= 0) {
+      if (gliding) continue;
       // Конец жеста мог потеряться: не оставляем Cmd зажатым
-      if ((switching || zooming) && -seen.timeIntervalSinceNow > 1.5) { appEnd(); zoomEnd(); }
+      if ((switching || zooming || panning) && -seen.timeIntervalSinceNow > 1.5) { appEnd(); zoomEnd(); panEnd(); }
       // Адрес Tailscale сменился или пропал: перезапускаемся, launchd поднимет заново
       if (tailscaleAddress() != address) return 1;
       continue;
