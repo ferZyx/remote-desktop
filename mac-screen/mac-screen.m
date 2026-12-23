@@ -179,12 +179,15 @@ static int runMode(double seconds, bool keep, bool child) {
   (void)v; return returned ? 3 : 0;
 }
 
-/** Запускает программу и возвращает её вывод */
+/** Запускает программу и возвращает её вывод; nil — запустить не удалось */
 static NSString *output(NSString *path, NSArray *args) {
   NSTask *t = [NSTask new]; NSPipe *p = [NSPipe pipe];
   t.executableURL = [NSURL fileURLWithPath:path]; t.arguments = args; t.standardOutput = p; t.standardError = NSFileHandle.fileHandleWithNullDevice;
-  if (![t launchAndReturnError:nil]) return @"";
+  NSError *error = nil;
+  if (![t launchAndReturnError:&error]) { say(@"не запустилась %@: %@", path.lastPathComponent, error.localizedDescription); return nil; }
   NSData *d = [p.fileHandleForReading readDataToEndOfFile]; [t waitUntilExit];
+  // Закрываем сразу: иначе открытые файлы копятся, и через несколько минут проверка перестаёт работать
+  [p.fileHandleForReading closeFile];
   return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
 }
 
@@ -194,19 +197,22 @@ static NSString *laptopsFile(void) {
   return e ? @(e) : [NSHomeDirectory() stringByAppendingPathComponent:@".config/mac-screen/laptops"];
 }
 
-/** Проверяет, управляет ли сейчас ноутбук этим Mac */
-static bool laptopConnected(void) {
+/** Проверяет, управляет ли сейчас ноутбук этим Mac: 1 — да, 0 — нет, -1 — проверить не удалось */
+static int laptopConnected(void) { @autoreleasepool {
   // Смотрим только серверный процесс: у остальных бывают исходящие сеансы с Mac на ноутбук
-  NSString *pids = [output(@"/usr/bin/pgrep", @[@"-f", @"MacOS/RustDesk --server"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-  if (!pids.length) return false;
+  NSString *found = output(@"/usr/bin/pgrep", @[@"-f", @"MacOS/RustDesk --server"]);
+  if (!found) return -1;
+  NSString *pids = [found stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (!pids.length) return 0;
   NSString *list = output(@"/usr/sbin/lsof", @[@"-nP", @"-a", @"-p", [pids stringByReplacingOccurrencesOfString:@"\n" withString:@","], @"-iTCP", @"-sTCP:ESTABLISHED", @"-Fn"]);
+  if (!list) return -1;
   NSString *ips = [NSString stringWithContentsOfFile:laptopsFile() encoding:NSUTF8StringEncoding error:nil] ?: @"";
   for (NSString *line in [ips componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
     NSString *ip = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    if (ip.length && ![ip hasPrefix:@"#"] && [list containsString:[NSString stringWithFormat:@"->%@:", ip]]) return true;
+    if (ip.length && ![ip hasPrefix:@"#"] && [list containsString:[NSString stringWithFormat:@"->%@:", ip]]) return 1;
   }
-  return false;
-}
+  return 0;
+} }
 
 /** Запускает режим экрана отдельным процессом: если он упадёт, монитор вернёт родитель */
 static pid_t startChild(bool keep) {
@@ -229,8 +235,11 @@ static int watchMode(double max, double grace, bool keep) {
   // Прошлый запуск мог оборваться с отключённым монитором
   if (!waitFor(2, ^bool { return findMonitor() != 0; })) { say(@"монитора нет, возвращаю"); restoreMonitor(); }
   pid_t child = 0; int seen = 0; bool skip = false; NSDate *start = [NSDate date], *last = nil;
-  while (!stopped && (max <= 0 || -start.timeIntervalSinceNow < max)) {
-    bool on = laptopConnected();
+  while (!stopped && (max <= 0 || -start.timeIntervalSinceNow < max)) { @autoreleasepool {
+    int state = laptopConnected();
+    // Сбой проверки — не отключение ноутбука: сохраняем прошлое состояние
+    if (state < 0) { if (last) last = [NSDate date]; pump(2); continue; }
+    bool on = state == 1;
     seen = on ? seen + 1 : 0; if (on) last = [NSDate date];
     if (child) {
       int st = 0;
@@ -246,7 +255,7 @@ static int watchMode(double max, double grace, bool keep) {
     // После сбоя не включаем режим повторно, пока ноутбук не переподключится
     if (!on && !child) skip = false;
     pump(0.5);
-  }
+  } }
   if (child) stopChild(child);
   if (!waitFor(2, ^bool { return findMonitor() != 0; })) restoreMonitor();
   say(@"слежение остановлено"); return 0;
@@ -270,7 +279,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
   signal(SIGTERM, onSignal); signal(SIGINT, onSignal); signal(SIGHUP, onSignal);
   if ([cmd isEqual:@"state"]) { printState(); return 0; }
   if ([cmd isEqual:@"restore"]) { bool ok = restoreMonitor(); printState(); return ok ? 0 : 1; }
-  if ([cmd isEqual:@"connected"]) { bool on = laptopConnected(); say(@"ноутбук %@", on ? @"подключён" : @"не подключён"); return on ? 0 : 1; }
+  if ([cmd isEqual:@"connected"]) { bool on = laptopConnected() == 1; say(@"ноутбук %@", on ? @"подключён" : @"не подключён"); return on ? 0 : 1; }
   if ([cmd isEqual:@"watch"]) return watchMode(number(argc, argv, "--max", 0), number(argc, argv, "--grace", 5), keep);
   double seconds = argc > 2 ? atof(argv[2]) : 0;
   if ([cmd isEqual:@"run"] && (seconds > 0 || child)) return runMode(seconds, keep, child);

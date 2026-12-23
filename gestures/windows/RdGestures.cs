@@ -198,9 +198,10 @@ class Program : Form {
     onWindow = delegate { SessionActive(); };
     SetWinEventHook(3, 3, IntPtr.Zero, onWindow, 0, 0, 0);
     FormClosed += delegate { WindowsGestures.Restore(); };
-    BeginInvoke(new Action(delegate { SessionActive(); }));
     var d = new[] { new RawDevice { Page = 0x0D, Usage = 5, Flags = 0x100, Window = Handle } };
     Log("запуск, Mac " + mac + ", тачпад " + RegisterRawInputDevices(d, 1, (uint)Marshal.SizeOf(typeof(RawDevice))));
+    // Только теперь у окна есть дескриптор, раньше BeginInvoke падает
+    BeginInvoke(new Action(delegate { SessionActive(); }));
   }
 
   /// <summary>Окно остаётся скрытым</summary>
