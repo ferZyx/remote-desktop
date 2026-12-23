@@ -26,9 +26,14 @@ static void key(CGKeyCode code, bool down, CGEventFlags flags) {
 
 /** Нажимает Ctrl + стрелку: этими сочетаниями macOS управляет столами и Mission Control */
 static void controlArrow(CGKeyCode code) {
+  // Отдельный источник: наши Ctrl и Fn не смешиваются с состоянием настоящей клавиатуры и не залипают
+  static CGEventSourceRef source = NULL; if (!source) source = CGEventSourceCreate(kCGEventSourceStatePrivate);
   // Без признака Fn система не узнаёт стрелки в своих сочетаниях
   CGEventFlags f = kCGEventFlagMaskControl | kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad;
-  key(code, true, f); key(code, false, f);
+  for (int down = 1; down >= 0; down--) {
+    CGEventRef e = CGEventCreateKeyboardEvent(source, code, down);
+    CGEventSetFlags(e, f); CGEventPost(kCGHIDEventTap, e); CFRelease(e);
+  }
 }
 
 static bool switching = false; static int switchSteps = 0;

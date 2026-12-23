@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -75,16 +76,39 @@ static class WindowsActions {
   static void Key(byte k, bool down) { bool extended = k == Win || (k >= Left && k <= Down); keybd_event(k, 0, (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero); }
 
   /// <summary>Нажимает сочетание клавиш</summary>
-  static void Chord(params byte[] keys) { foreach (byte k in keys) Key(k, true); for (int i = keys.Length - 1; i >= 0; i--) Key(keys[i], false); }
+  static void Chord(params byte[] keys) { used = Environment.TickCount; foreach (byte k in keys) Key(k, true); for (int i = keys.Length - 1; i >= 0; i--) Key(keys[i], false); }
+
+  static int used = Environment.TickCount - 100000;
+  /// <summary>Повторно отпускает наши клавиши: RustDesk, выйдя вперёд, перехватывает клавиатуру и может не пропустить отпускание</summary>
+  public static void ReleaseAll() {
+    // Только сразу после нашего жеста, иначе отпустили бы то, что держит сам пользователь
+    if (switching || Environment.TickCount - used > 3000) return;
+    foreach (byte k in new[] { Win, Alt, Ctrl, Shift, Tab }) Key(k, false);
+  }
+
+  /// <summary>Есть ли в списке Alt+Tab строка выше или ниже выбранной; не удалось узнать — считаем, что есть</summary>
+  static bool RowExists(bool up) {
+    try {
+      var now = AutomationElement.FocusedElement; var at = now.Current.BoundingRectangle;
+      var parent = TreeWalker.ControlViewWalker.GetParent(now); if (parent == null || at.IsEmpty) return true;
+      int others = 0;
+      foreach (AutomationElement e in parent.FindAll(TreeScope.Children, Condition.TrueCondition)) {
+        var b = e.Current.BoundingRectangle; if (b.IsEmpty) continue; others++;
+        if (up ? b.Bottom <= at.Top + 5 : b.Top >= at.Bottom - 5) return true;
+      }
+      // Один элемент — значит, прочитали не список окон
+      return others < 2;
+    } catch (Exception) { return true; }
+  }
 
   /// <summary>Выполняет жест; щипок пропускает, его Windows обрабатывает сама</summary>
   public static void Run(string c, string v) {
-    if (c == "t" && v == "e") { if (switching) Key(Alt, false); switching = false; }
+    if (c == "t" && v == "e") { if (switching) { Key(Alt, false); used = Environment.TickCount; } switching = false; }
     else if (c == "t") {
       // Alt держим до конца жеста: тогда можно листать список окон
       if (!switching) { Key(Alt, true); switching = true; }
       // Список бывает в несколько строк: вверх и вниз ходим стрелками
-      if (v == "1") Chord(Tab); else if (v == "-1") Chord(Shift, Tab); else Chord(v == "up" ? Up : Down);
+      if (v == "1") Chord(Tab); else if (v == "-1") Chord(Shift, Tab); else if (RowExists(v == "up")) Chord(v == "up" ? Up : Down);
     } else if (c == "s") {
       if (v == "up") Chord(Win, Tab); else if (v == "down") Chord(Win, D);
       else Chord(Ctrl, Win, v == "right" ? Right : Left);
@@ -95,9 +119,11 @@ static class WindowsActions {
 /// <summary>Распознаёт жесты по кадрам касаний; размеры — в долях ширины тачпада</summary>
 class Recognizer {
   // Пороги подобраны по журналу: обычный свайп владельца — 0,05–0,06, дрожание пальцев — до 0,01
-  const double First = 0.02, Step = 0.045, RowStep = 0.06, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
+  const double First = 0.014, RowStep = 0.07, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
   /// <summary>Какие жесты выключены в Windows и достаются нам; включённые она выполняет сама</summary>
   public bool Three = true, FourOn = true;
+  /// <summary>Сколько вести пальцы до следующего окна: чем больше, тем медленнее листание</summary>
+  public double Step = 0.055;
   readonly Action<string, string> send; readonly Action<string> log;
   Dictionary<int, Touch> last = new Dictionary<int, Touch>();
   int most, frames, steps; double x, y, sumX, sumY, startGap, lastGap, farGap; bool zoom, pan, apps, done;
@@ -176,6 +202,7 @@ class Program : Form {
   [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr h, uint command, byte[] data, ref uint size, uint header);
   delegate void WindowEvent(IntPtr hook, uint e, IntPtr w, int o, int c, uint thread, uint time);
   [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WindowEvent f, uint pid, uint thread, uint flags);
+  readonly System.Windows.Forms.Timer release = new System.Windows.Forms.Timer { Interval = 400 };
   WindowEvent onWindow; // поле, чтобы сборщик мусора не удалил обработчик
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
@@ -209,6 +236,7 @@ class Program : Form {
     }, delegate(string t) { if (toMac || !t.StartsWith("касание: пальцев 2")) Log(t); });
     // Следим за сменой окна сразу, а не при первом касании: Windows решает о жесте в его начале
     onWindow = delegate { SessionActive(); };
+    release.Tick += delegate { release.Stop(); WindowsActions.ReleaseAll(); };
     SetWinEventHook(3, 3, IntPtr.Zero, onWindow, 0, 0, 0);
     var d = new[] { new RawDevice { Page = 0x0D, Usage = 5, Flags = 0x100, Window = Handle } };
     Log("запуск, Mac " + mac + ", тачпад " + RegisterRawInputDevices(d, 1, (uint)Marshal.SizeOf(typeof(RawDevice))));
@@ -234,6 +262,8 @@ class Program : Form {
       using (var p = Process.GetProcessById((int)pid)) { name = p.ProcessName; active = name.ToLowerInvariant() == "rustdesk" && title.ToString() != "RustDesk"; }
     } catch (ArgumentException) { }
     if (active != was) Log(active ? "сеанс впереди" : "сеанс не впереди");
+    // Клавиши отпускаем дважды: сразу и когда RustDesk уже точно забрал клавиатуру
+    if (active && !was) { WindowsActions.ReleaseAll(); release.Stop(); release.Start(); }
     return active;
   }
 
@@ -242,7 +272,7 @@ class Program : Form {
   /// <summary>Разбирает системное сообщение с отчётами тачпада</summary>
   void OnRaw(IntPtr handle) {
     // Куда идёт жест, решаем в его начале: список окон Alt+Tab сам становится передним окном
-    if (recognizer.Seen == 0) { toMac = SessionActive(); recognizer.Three = Off("ThreeFingerSlideEnabled"); recognizer.FourOn = Off("FourFingerSlideEnabled"); }
+    if (recognizer.Seen == 0) { toMac = SessionActive(); recognizer.Step = toMac ? 0.055 : 0.07; recognizer.Three = Off("ThreeFingerSlideEnabled"); recognizer.FourOn = Off("FourFingerSlideEnabled"); }
     uint size = 0; GetRawInputData(handle, 0x10000003, null, ref size, 24);
     var raw = new byte[size]; if (GetRawInputData(handle, 0x10000003, raw, ref size, 24) != size || BitConverter.ToInt32(raw, 0) != 2) return;
     IntPtr id = (IntPtr)BitConverter.ToInt64(raw, 8); Hid.Device d;
