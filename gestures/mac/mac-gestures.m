@@ -189,7 +189,15 @@ static void playPause(void) {
   }
 }
 
-/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e | k k (жест ещё идёт) | m play */
+/** Открывает в Shottr выделение области. Не выводим его вперёд сами: снимать нужно то, что сейчас на экране */
+static void screenshot(void) {
+  NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration]; how.activates = NO;
+  [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"shottr://grab/area"] configuration:how completionHandler:^(NSRunningApplication *app, NSError *error) {
+    if (error) say(@"Shottr не открылся: %@", error.localizedDescription);
+  }];
+}
+
+/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e | k k (жест ещё идёт) | m play|shot */
 static void handle(NSArray<NSString *> *p) {
   NSString *c = p[1], *v = p[2];
   if ([c isEqual:@"z"]) {
@@ -212,8 +220,7 @@ static void handle(NSArray<NSString *> *p) {
     if ([v isEqual:@"up"] || [v isEqual:@"down"]) return;
     if ([v isEqual:@"e"]) appEnd(); else appStep(v.intValue < 0 ? -1 : 1);
   } else if ([c isEqual:@"m"]) {
-    if (![v isEqual:@"play"]) return;
-    playPause();
+    if ([v isEqual:@"play"]) playPause(); else if ([v isEqual:@"shot"]) screenshot(); else return;
   } else if ([c isEqual:@"s"]) {
     NSNumber *k = @{@"up": @(kUp), @"down": @(kDown), @"left": @(kLeft), @"right": @(kRight)}[v];
     if (k) controlArrow(k.unsignedShortValue);

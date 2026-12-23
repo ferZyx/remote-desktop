@@ -187,6 +187,36 @@ class Recognizer {
   }
 }
 
+/// <summary>Ловит PrintScreen, пока впереди сеанс: RustDesk эту клавишу на Mac не передаёт</summary>
+class PrintKey {
+  delegate IntPtr Hook(int code, IntPtr message, IntPtr data);
+  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int type, Hook f, IntPtr module, uint thread);
+  [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+  readonly Action pressed; readonly Hook onKey; // поле, чтобы сборщик мусора не удалил обработчик
+  IntPtr hook; bool down;
+  public PrintKey(Action pressed) { this.pressed = pressed; onKey = OnKey; }
+
+  /// <summary>Включает или снимает перехват. Включаем при входе в сеанс: последний поставленный получает клавишу раньше RustDesk</summary>
+  public void Set(bool on) {
+    if (on == (hook != IntPtr.Zero)) return;
+    if (!on) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; return; }
+    down = false; hook = SetWindowsHookEx(13, onKey, GetModuleHandle(null), 0);
+    if (hook == IntPtr.Zero) Program.Log("перехват PrintScreen не создан: " + Marshal.GetLastWin32Error());
+  }
+
+  /// <summary>Забирает только PrintScreen, остальные клавиши сразу передаёт дальше</summary>
+  IntPtr OnKey(int code, IntPtr message, IntPtr data) {
+    // 0x2C — код PrintScreen
+    if (code != 0 || Marshal.ReadInt32(data) != 0x2C) return CallNextHookEx(hook, code, message, data);
+    int m = message.ToInt32(); bool press = m == 0x100 || m == 0x104;
+    // Если RustDesk оказался первым, нажатие он съел и до нас дошло только отпускание. Автоповтор не считаем
+    if (!down) pressed();
+    down = press; return (IntPtr)1;
+  }
+}
+
 /// <summary>Скрытое окно, которое получает касания и отправляет жесты</summary>
 class Program : Form {
   [StructLayout(LayoutKind.Sequential)] struct RawDevice { public ushort Page, Usage; public uint Flags; public IntPtr Window; }
@@ -206,7 +236,7 @@ class Program : Form {
   readonly Dictionary<IntPtr, Hid.Device> devices = new Dictionary<IntPtr, Hid.Device>();
   readonly List<Touch> touches = new List<Touch>();
   readonly UdpClient udp = new UdpClient();
-  readonly Recognizer recognizer;
+  readonly Recognizer recognizer; readonly PrintKey print;
   int expected, got; long number; IntPtr lastWindow; bool active, toMac;
 
   /// <summary>Пишет строку в журнал рядом с программой</summary>
@@ -225,6 +255,8 @@ class Program : Form {
       Send(c, v);
       if (c == "s" || c == "m" || v == "b") Log("отправлено " + c + " " + v);
     }, delegate(string t) { if (toMac || !t.StartsWith("касание: пальцев 2")) Log(t); });
+    // Отправляем уже после выхода из перехвата: Windows ждёт его ответа и держит всю клавиатуру
+    print = new PrintKey(delegate { BeginInvoke(new Action(delegate { Send("m", "shot"); Log("отправлено m shot"); })); });
     // Следим за сменой окна сразу, а не при первом касании: Windows решает о жесте в его начале
     // Неподвижные пальцы ничего не присылают, а Mac через 1,5 секунды тишины закрыл бы список программ
     alive.Tick += delegate { if (toMac && recognizer.Held) Send("k", "k"); };
@@ -264,6 +296,7 @@ class Program : Form {
       using (var p = Process.GetProcessById((int)pid)) { name = p.ProcessName; active = name.ToLowerInvariant() == "rustdesk" && title.ToString() != "RustDesk"; }
     } catch (ArgumentException) { }
     if (active != was) Log(active ? "сеанс впереди" : "сеанс не впереди");
+    print.Set(active);
     // Клавиши отпускаем дважды: сразу и когда RustDesk уже точно забрал клавиатуру
     if (active && !was) { WindowsActions.ReleaseAll(); release.Stop(); release.Start(); }
     return active;
