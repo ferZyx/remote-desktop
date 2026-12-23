@@ -146,7 +146,7 @@ static void startTap(void) {
   }];
 }
 
-/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e */
+/** Выполняет команду: z b | z <число> | z e | t <1|-1> | t e | s up|down|left|right | p h|b|<x,y>|e | k k (жест ещё идёт) */
 static void handle(NSArray<NSString *> *p) {
   NSString *c = p[1], *v = p[2];
   if ([c isEqual:@"z"]) {
@@ -194,6 +194,26 @@ static bool allowed(struct in_addr a) {
   return [[list componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] containsObject:@(inet_ntoa(a))];
 }
 
+/** Номера окон на экране */
+static NSSet *screenWindows(void) {
+  NSMutableSet *ids = [NSMutableSet set];
+  for (NSDictionary *w in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) [ids addObject:w[(id)kCGWindowNumber]];
+  return ids;
+}
+
+/** Замер: через сколько после Cmd+Tab появляется список. nudge — сделать ещё шаг вперёд и назад */
+static void measure(bool nudge) {
+  NSSet *before = screenWindows(); double start = now(); int shown = -1;
+  appStep(1); if (nudge) { appStep(1); appStep(-1); }
+  while (now() - start < 1.0) {
+    NSMutableSet *added = [screenWindows() mutableCopy]; [added minusSet:before];
+    if (added.count) { shown = (int)((now() - start) * 1000); break; } usleep(5000);
+  }
+  // Возвращаемся к прежней программе
+  appStep(-1); appEnd();
+  say(@"замер%@: список через %d мс", nudge ? @" с лишним шагом" : @"", shown); usleep(700000);
+}
+
 /** Показывать ли запрос права: после перезапусков в ожидании — не чаще раза в 10 минут */
 static bool firstWait(void) {
   NSString *f = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mac-gestures-asked"];
@@ -203,10 +223,11 @@ static bool firstWait(void) {
 }
 
 /** Ждёт права на управление и принимает жесты */
-int main(void) { @autoreleasepool {
+int main(int argc, const char **argv) { @autoreleasepool {
   if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt: @(firstWait())})) {
     say(@"жду «Универсальный доступ»"); sleep(10); return 1;
   }
+  if (argc > 1 && !strcmp(argv[1], "--test")) { for (int i = 0; i < 4; i++) measure(i % 2); return 0; }
   // Слушаем только адрес Tailscale: из домашней или чужой сети порт недоступен
   in_addr_t address; while (!(address = tailscaleAddress())) sleep(3);
   int fd = socket(AF_INET, SOCK_DGRAM, 0);

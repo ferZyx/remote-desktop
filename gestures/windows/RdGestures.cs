@@ -100,7 +100,7 @@ static class WindowsActions {
 /// <summary>Распознаёт жесты по кадрам касаний; размеры — в долях ширины тачпада</summary>
 class Recognizer {
   // Пороги подобраны по журналу: обычный свайп владельца — 0,05–0,06, дрожание пальцев — до 0,01
-  const double First = 0.014, RowStep = 0.07, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
+  const double First = 0.008, RowStep = 0.07, Vertical = 0.04, Four = 0.04, Pinch = 0.03, Pan = 0.006;
   /// <summary>Какие жесты выключены в Windows и достаются нам; включённые она выполняет сама</summary>
   public bool Three = true, FourOn = true;
   /// <summary>Сколько вести пальцы до следующего окна: чем больше, тем медленнее листание</summary>
@@ -109,12 +109,15 @@ class Recognizer {
   Dictionary<int, Touch> last = new Dictionary<int, Touch>();
   int most, frames, steps; double x, y, sumX, sumY, startGap, lastGap, farGap; bool zoom, pan, apps, done;
   public int Seen { get { return frames; } }
+  int touched, began; int firstStep;
+  /// <summary>Идёт ли жест, у которого Mac ждёт конца. Без касаний дольше 20 секунд считаем, что конец потерян</summary>
+  public bool Held { get { return (apps || zoom || pan) && Environment.TickCount - touched < 20000; } }
   public Recognizer(Action<string, string> send, Action<string> log) { this.send = send; this.log = log; }
 
   /// <summary>Заканчивает жест: все пальцы подняты</summary>
   public void End() {
     // Итог касания: по нему видно, чего не хватило до жеста. Одиночные касания не пишем
-    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, путь x {2:F2} y {3:F2}, щипок {4:F2}, шагов {5}, итог {6}", most, frames, sumX, sumY, farGap, steps, zoom ? "щипок" : pan ? "прокрутка" : apps ? "программы" : done ? "свайп" : "нет жеста"));
+    if (most > 1) log(string.Format(CultureInfo.InvariantCulture, "касание: пальцев {0}, кадров {1}, путь x {2:F2} y {3:F2}, щипок {4:F2}, шагов {5}, до первого {7} мс, итог {6}", most, frames, sumX, sumY, farGap, steps, zoom ? "щипок" : pan ? "прокрутка" : apps ? "программы" : done ? "свайп" : "нет жеста", firstStep)); firstStep = 0;
     // Конец отправляем трижды: UDP может потерять пакет
     for (int i = 0; i < 3; i++) { if (zoom) send("z", "e"); if (pan) send("p", "e"); if (apps) send("t", "e"); }
     zoom = pan = apps = done = false; most = frames = steps = 0; x = y = sumX = sumY = farGap = 0; last.Clear();
@@ -126,7 +129,7 @@ class Recognizer {
   /// <summary>Обрабатывает один кадр</summary>
   public void Frame(List<Touch> t) {
     if (t.Count == 0) { End(); return; }
-    frames++;
+    frames++; touched = Environment.TickCount; if (frames == 1) began = touched;
     // Сдвиг считаем только по пальцам, которые были и в прошлом кадре: потерянный на миг палец жест не обрывает
     double dx = 0, dy = 0; int common = 0;
     foreach (var f in t) { Touch old; if (last.TryGetValue(f.Id, out old)) { dx += f.X - old.X; dy += f.Y - old.Y; common++; } }
@@ -145,7 +148,7 @@ class Recognizer {
     else if (done) return;
     else if (most == 3 && Three) {
       if (Math.Abs(y) > Vertical && Math.Abs(y) > Math.Abs(x)) { done = true; send("s", y < 0 ? "up" : "down"); }
-      else if (Math.Abs(x) > First && Math.Abs(x) > Math.Abs(y)) { apps = true; steps++; send("t", x > 0 ? "1" : "-1"); x = y = 0; }
+      else if (Math.Abs(x) > First && Math.Abs(x) > 1.5 * Math.Abs(y)) { apps = true; steps++; firstStep = Environment.TickCount - began; send("t", x > 0 ? "1" : "-1"); x = y = 0; }
     } else if (most >= 4 && FourOn && Math.Max(Math.Abs(x), Math.Abs(y)) > Four) {
       done = true;
       // Столы едут за пальцами, так принято и на Mac, и в Windows
@@ -189,6 +192,7 @@ class Program : Form {
   delegate void WindowEvent(IntPtr hook, uint e, IntPtr w, int o, int c, uint thread, uint time);
   [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WindowEvent f, uint pid, uint thread, uint flags);
   readonly System.Windows.Forms.Timer release = new System.Windows.Forms.Timer { Interval = 400 };
+  readonly System.Windows.Forms.Timer alive = new System.Windows.Forms.Timer { Interval = 300 };
   WindowEvent onWindow; // поле, чтобы сборщик мусора не удалил обработчик
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -215,13 +219,13 @@ class Program : Form {
     udp.Connect(mac, 21190);
     recognizer = new Recognizer(delegate(string c, string v) {
       if (!toMac) { WindowsActions.Run(c, v); if (c == "s") Log("Windows: " + c + " " + v); return; }
-      // Номер — время в миллисекундах, но всегда больше предыдущего
-      number = Math.Max(number + 1, (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000);
-      byte[] b = Encoding.ASCII.GetBytes(number + " " + c + " " + v);
-      try { udp.Send(b, b.Length); } catch (SocketException e) { Log("отправка: " + e.Message); }
+      Send(c, v);
       if (c == "s" || v == "b") Log("отправлено " + c + " " + v);
     }, delegate(string t) { if (toMac || !t.StartsWith("касание: пальцев 2")) Log(t); });
     // Следим за сменой окна сразу, а не при первом касании: Windows решает о жесте в его начале
+    // Неподвижные пальцы ничего не присылают, а Mac через 1,5 секунды тишины закрыл бы список программ
+    alive.Tick += delegate { if (toMac && recognizer.Held) Send("k", "k"); };
+    alive.Start();
     onWindow = delegate { SessionActive(); };
     release.Tick += delegate { release.Stop(); WindowsActions.ReleaseAll(); };
     SetWinEventHook(3, 3, IntPtr.Zero, onWindow, 0, 0, 0);
@@ -229,6 +233,14 @@ class Program : Form {
     Log("запуск, Mac " + mac + ", тачпад " + RegisterRawInputDevices(d, 1, (uint)Marshal.SizeOf(typeof(RawDevice))));
     // Только теперь у окна есть дескриптор, раньше BeginInvoke падает
     BeginInvoke(new Action(delegate { SessionActive(); }));
+  }
+
+  /// <summary>Отправляет команду на Mac</summary>
+  void Send(string c, string v) {
+    // Номер — время в миллисекундах, но всегда больше предыдущего
+    number = Math.Max(number + 1, (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000);
+    byte[] b = Encoding.ASCII.GetBytes(number + " " + c + " " + v);
+    try { udp.Send(b, b.Length); } catch (SocketException e) { Log("отправка: " + e.Message); }
   }
 
   /// <summary>Окно остаётся скрытым</summary>
