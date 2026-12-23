@@ -100,6 +100,13 @@ static bool setHiDPI(CGDirectDisplayID d) {
 /** Ждёт заданное число секунд, не блокируя системные события */
 static void pump(double seconds) { CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false); }
 
+/** Ждёт, пока условие не выполнится; false — не дождались за limit секунд */
+static bool waitFor(double limit, bool (^ready)(void)) {
+  NSDate *start = [NSDate date];
+  while (!ready()) { if (-start.timeIntervalSinceNow > limit) return false; pump(0.05); }
+  return true;
+}
+
 static volatile sig_atomic_t stopped = 0;
 /** Обработчик сигналов: только просит основной цикл завершиться */
 static void onSignal(int s) { stopped = 1; }
@@ -130,15 +137,18 @@ static int runMode(double seconds, bool keep, bool child) {
 
   CGVirtualDisplay *v = createDisplay();
   if (!v) { say(@"виртуальный экран не создался, ничего не меняю"); return 1; }
-  pump(2);
-  if (!CGDisplayIsActive(v.displayID) || !setHiDPI(v.displayID)) { say(@"виртуальный экран не готов"); return 1; }
-  pump(1); printState();
+  CGDirectDisplayID vid = v.displayID;
+  // Ждём ровно столько, сколько нужно macOS, а не фиксированное время
+  bool ok = waitFor(5, ^bool { return CGDisplayIsActive(vid) && setHiDPI(vid); }) &&
+            waitFor(3, ^bool { CGDisplayModeRef m = CGDisplayCopyDisplayMode(vid); size_t w = CGDisplayModeGetPixelWidth(m), l = CGDisplayModeGetWidth(m); CGDisplayModeRelease(m); return w == kWidth && l == kWidth / 2; });
+  if (!ok) { say(@"виртуальный экран не готов"); return 1; }
+  printState();
   // Монитор отключаем, только когда виртуальный экран точно работает: без экранов остаться нельзя
   if (!keep && !setMonitor(monitor, false, kCGConfigureForAppOnly)) { setMonitor(monitor, true, kCGConfigureForAppOnly); return 1; }
 
   NSDate *start = [NSDate date]; bool poked = false, returned = false;
   while (!stopped && (seconds <= 0 || -start.timeIntervalSinceNow < seconds)) {
-    pump(0.25);
+    pump(0.1);
     // Родитель умер: следить за подключением некому, поэтому возвращаем монитор
     if (child && getppid() != parent) { say(@"родитель завершился"); break; }
     double age = -start.timeIntervalSinceNow;
@@ -146,7 +156,8 @@ static int runMode(double seconds, bool keep, bool child) {
     // Монитор включил кто-то другой (пользователь или BetterDisplay): не спорим и выходим
     if (!keep && age > 1 && findMonitor()) { say(@"монитор включён извне"); returned = true; break; }
   }
-  if (!keep) { setMonitor(monitor, true, kCGConfigureForAppOnly); pump(2); }
+  // Виртуальный экран убираем только после возврата монитора
+  if (!keep) { setMonitor(monitor, true, kCGConfigureForAppOnly); waitFor(5, ^bool { return findMonitor() && CGDisplayIsActive(findMonitor()); }); }
   say(@"конец"); printState();
   (void)v; return returned ? 3 : 0;
 }
@@ -191,7 +202,7 @@ static pid_t startChild(bool keep) {
 /** Останавливает режим экрана; если процесс завис, завершает его принудительно */
 static void stopChild(pid_t pid) {
   kill(pid, SIGTERM);
-  for (int i = 0; i < 40; i++) { if (waitpid(pid, NULL, WNOHANG) == pid) return; pump(0.25); }
+  for (int i = 0; i < 200; i++) { if (waitpid(pid, NULL, WNOHANG) == pid) return; pump(0.05); }
   say(@"процесс завис, завершаю принудительно"); kill(pid, SIGKILL); waitpid(pid, NULL, 0);
 }
 
@@ -217,7 +228,7 @@ static int watchMode(double max, double grace, bool keep) {
     } else if (seen >= 2 && !skip) { say(@"ноутбук подключился"); child = startChild(keep); if (child < 0) child = 0; }
     // После сбоя не включаем режим повторно, пока ноутбук не переподключится
     if (!on && !child) skip = false;
-    pump(2);
+    pump(0.5);
   }
   if (child) stopChild(child);
   if (!findMonitor()) restoreMonitor();
@@ -243,7 +254,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
   if ([cmd isEqual:@"state"]) { printState(); return 0; }
   if ([cmd isEqual:@"restore"]) { bool ok = restoreMonitor(); printState(); return ok ? 0 : 1; }
   if ([cmd isEqual:@"connected"]) { bool on = laptopConnected(); say(@"ноутбук %@", on ? @"подключён" : @"не подключён"); return on ? 0 : 1; }
-  if ([cmd isEqual:@"watch"]) return watchMode(number(argc, argv, "--max", 0), number(argc, argv, "--grace", 30), keep);
+  if ([cmd isEqual:@"watch"]) return watchMode(number(argc, argv, "--max", 0), number(argc, argv, "--grace", 5), keep);
   double seconds = argc > 2 ? atof(argv[2]) : 0;
   if ([cmd isEqual:@"run"] && (seconds > 0 || child)) return runMode(seconds, keep, child);
   say(@"использование: mac-screen state | restore | connected | run <секунды> | watch [--max с] [--grace с] [--keep-monitor]"); return 1;
