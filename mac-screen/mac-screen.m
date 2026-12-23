@@ -2,6 +2,7 @@
 // Использует недокументированные функции macOS, после обновления системы может перестать работать.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreAudio/CoreAudio.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -229,6 +230,61 @@ static void stopChild(pid_t pid) {
   say(@"процесс завис, завершаю принудительно"); kill(pid, SIGKILL); waitpid(pid, NULL, 0);
 }
 
+/** Устройство, на которое сейчас выводится звук */
+static AudioDeviceID outputDevice(void) {
+  AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  AudioDeviceID d = 0; UInt32 n = sizeof d; AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &n, &d); return d;
+}
+
+/** Постоянный идентификатор устройства: обычный номер меняется после переподключения */
+static NSString *deviceUID(AudioDeviceID d) {
+  AudioObjectPropertyAddress a = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  CFStringRef uid = NULL; UInt32 n = sizeof uid;
+  return AudioObjectGetPropertyData(d, &a, 0, NULL, &n, &uid) ? nil : CFBridgingRelease(uid);
+}
+
+/** Находит устройство по постоянному идентификатору, 0 — не подключено */
+static AudioDeviceID deviceByUID(NSString *uid) {
+  AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  CFStringRef u = (__bridge CFStringRef)uid; AudioDeviceID d = 0; UInt32 n = sizeof d;
+  AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof u, &u, &n, &d); return d;
+}
+
+static const AudioObjectPropertyAddress kMute = {kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+/** Выключен ли звук устройства: 1 — да, 0 — нет, -1 — устройство этого не умеет */
+static int muted(AudioDeviceID d) {
+  UInt32 v = 0, n = sizeof v; Boolean can = false;
+  if (!AudioObjectHasProperty(d, &kMute) || AudioObjectIsPropertySettable(d, &kMute, &can) || !can) return -1;
+  return AudioObjectGetPropertyData(d, &kMute, 0, NULL, &n, &v) ? -1 : v != 0;
+}
+/** Включает или выключает звук устройства */
+static bool setMuted(AudioDeviceID d, bool on) { UInt32 v = on; return AudioObjectSetPropertyData(d, &kMute, 0, NULL, sizeof v, &v) == 0; }
+
+/** Файл со списком устройств, которые выключили мы: по нему звук вернётся и после сбоя */
+static NSString *mutedFile(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@".mac-screen-muted"]; }
+
+/** Выключает звук Mac на время сеанса; RustDesk берёт звук из системы, на ноутбуке он остаётся */
+static void muteForSession(void) {
+  static AudioDeviceID last = 0; AudioDeviceID d = outputDevice();
+  // Одно устройство выключаем один раз: если пользователь сам включит звук, не спорим
+  bool session = [NSFileManager.defaultManager fileExistsAtPath:mutedFile()];
+  if (!d || (session && d == last)) return;
+  last = d; NSString *uid = deviceUID(d); int m = muted(d);
+  NSMutableArray *list = [[NSArray arrayWithContentsOfFile:mutedFile()] mutableCopy] ?: [NSMutableArray array];
+  // Уже выключенное пользователем не записываем, иначе потом включили бы лишнее
+  if (m == 0 && uid && ![list containsObject:uid]) [list addObject:uid];
+  // Сначала список, потом звук: после сбоя между ними Mac не останется немым
+  [list writeToFile:mutedFile() atomically:YES];
+  if (m == 0) say(@"звук Mac выключен: %@", setMuted(d, true) ? @"ок" : @"ошибка"); else say(@"звук Mac: %@", m == 1 ? @"уже выключен" : @"это устройство не умеет выключаться");
+}
+
+/** Возвращает звук устройствам, которые выключили мы */
+static void unmuteAfterSession(void) {
+  NSArray *list = [NSArray arrayWithContentsOfFile:mutedFile()]; if (!list) return;
+  for (NSString *uid in list) { AudioDeviceID d = deviceByUID(uid); say(@"звук Mac возвращён: %@", d && setMuted(d, false) ? @"ок" : @"устройство не подключено"); }
+  [NSFileManager.defaultManager removeItemAtPath:mutedFile() error:nil];
+}
+
 /** Следит за подключением ноутбука и переключает экраны. max = 0 — без ограничения */
 static int watchMode(double max, double grace, bool keep) {
   say(@"слежу за подключениями, пауза перед возвратом %.0f с", grace);
@@ -241,6 +297,8 @@ static int watchMode(double max, double grace, bool keep) {
     if (state < 0) { if (last) last = [NSDate date]; pump(2); continue; }
     bool on = state == 1;
     seen = on ? seen + 1 : 0; if (on) last = [NSDate date];
+    // Звук не зависит от экрана: выключаем при подключении, возвращаем после той же паузы
+    if (seen >= 2) muteForSession(); else if (!on && (!last || -last.timeIntervalSinceNow > grace)) unmuteAfterSession();
     if (child) {
       int st = 0;
       if (waitpid(child, &st, WNOHANG) == child) {
@@ -257,6 +315,7 @@ static int watchMode(double max, double grace, bool keep) {
     pump(0.5);
   } }
   if (child) stopChild(child);
+  unmuteAfterSession();
   if (!waitFor(2, ^bool { return findMonitor() != 0; })) restoreMonitor();
   say(@"слежение остановлено"); return 0;
 }
