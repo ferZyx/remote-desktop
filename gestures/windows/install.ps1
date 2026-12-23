@@ -13,7 +13,7 @@ if ($Remove) { Unregister-ScheduledTask -TaskName $task -Confirm:$false; 'remove
 New-Item -ItemType Directory -Force $dir | Out-Null
 if ($Mac) { [IO.File]::WriteAllText((Join-Path $dir 'mac.txt'), $Mac) }
 Start-Sleep -Milliseconds 500
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /optimize /target:winexe "/out:$exe" "/lib:$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /r:WindowsBase.dll /r:System.Windows.Forms.dll (Join-Path $PSScriptRoot 'RdGestures.cs')
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /optimize /target:winexe "/out:$exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll (Join-Path $PSScriptRoot 'RdGestures.cs') (Join-Path $PSScriptRoot 'Switcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
 # Запуск в сеансе пользователя с обычными правами: касания видны только там

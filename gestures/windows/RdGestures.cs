@@ -9,7 +9,6 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
-using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -69,11 +68,11 @@ static class Hid {
 /// <summary>Вне сеанса повторяет стандартные жесты Windows: в её настройках они выключены, чтобы не мешать RustDesk</summary>
 static class WindowsActions {
   [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-  const byte Alt = 0x12, Tab = 0x09, Shift = 0x10, Ctrl = 0x11, Win = 0x5B, Left = 0x25, Up = 0x26, Right = 0x27, Down = 0x28, D = 0x44;
-  static bool switching;
+  const byte Tab = 0x09, Ctrl = 0x11, Win = 0x5B, Left = 0x25, Right = 0x27, D = 0x44;
+  static Switcher list;
 
   /// <summary>Нажимает или отпускает клавишу</summary>
-  static void Key(byte k, bool down) { bool extended = k == Win || (k >= Left && k <= Down); keybd_event(k, 0, (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero); }
+  static void Key(byte k, bool down) { bool extended = k == Win || k == Left || k == Right; keybd_event(k, 0, (extended ? 1u : 0u) | (down ? 0u : 2u), UIntPtr.Zero); }
 
   /// <summary>Нажимает сочетание клавиш</summary>
   static void Chord(params byte[] keys) { used = Environment.TickCount; foreach (byte k in keys) Key(k, true); for (int i = keys.Length - 1; i >= 0; i--) Key(keys[i], false); }
@@ -82,33 +81,15 @@ static class WindowsActions {
   /// <summary>Повторно отпускает наши клавиши: RustDesk, выйдя вперёд, перехватывает клавиатуру и может не пропустить отпускание</summary>
   public static void ReleaseAll() {
     // Только сразу после нашего жеста, иначе отпустили бы то, что держит сам пользователь
-    if (switching || Environment.TickCount - used > 3000) return;
-    foreach (byte k in new[] { Win, Alt, Ctrl, Shift, Tab }) Key(k, false);
-  }
-
-  /// <summary>Есть ли в списке Alt+Tab строка выше или ниже выбранной; не удалось узнать — считаем, что есть</summary>
-  static bool RowExists(bool up) {
-    try {
-      var now = AutomationElement.FocusedElement; var at = now.Current.BoundingRectangle;
-      var parent = TreeWalker.ControlViewWalker.GetParent(now); if (parent == null || at.IsEmpty) return true;
-      int others = 0;
-      foreach (AutomationElement e in parent.FindAll(TreeScope.Children, Condition.TrueCondition)) {
-        var b = e.Current.BoundingRectangle; if (b.IsEmpty) continue; others++;
-        if (up ? b.Bottom <= at.Top + 5 : b.Top >= at.Bottom - 5) return true;
-      }
-      // Один элемент — значит, прочитали не список окон
-      return others < 2;
-    } catch (Exception) { return true; }
+    if (Environment.TickCount - used > 3000) return;
+    foreach (byte k in new[] { Win, Ctrl, Tab }) Key(k, false);
   }
 
   /// <summary>Выполняет жест; щипок пропускает, его Windows обрабатывает сама</summary>
   public static void Run(string c, string v) {
-    if (c == "t" && v == "e") { if (switching) { Key(Alt, false); used = Environment.TickCount; } switching = false; }
-    else if (c == "t") {
-      // Alt держим до конца жеста: тогда можно листать список окон
-      if (!switching) { Key(Alt, true); switching = true; }
-      // Список бывает в несколько строк: вверх и вниз ходим стрелками
-      if (v == "1") Chord(Tab); else if (v == "-1") Chord(Shift, Tab); else if (RowExists(v == "up")) Chord(v == "up" ? Up : Down);
+    if (c == "t") {
+      if (list == null) list = new Switcher();
+      if (v != "e") list.Move(v); else if (!list.Finish()) Program.Log("Windows не дала перейти в выбранное окно");
     } else if (c == "s") {
       if (v == "up") Chord(Win, Tab); else if (v == "down") Chord(Win, D);
       else Chord(Ctrl, Win, v == "right" ? Right : Left);
@@ -123,7 +104,7 @@ class Recognizer {
   /// <summary>Какие жесты выключены в Windows и достаются нам; включённые она выполняет сама</summary>
   public bool Three = true, FourOn = true;
   /// <summary>Сколько вести пальцы до следующего окна: чем больше, тем медленнее листание</summary>
-  public double Step = 0.055;
+  public double Step = 0.065;
   readonly Action<string, string> send; readonly Action<string> log;
   Dictionary<int, Touch> last = new Dictionary<int, Touch>();
   int most, frames, steps; double x, y, sumX, sumY, startGap, lastGap, farGap; bool zoom, pan, apps, done;
@@ -175,8 +156,13 @@ class Recognizer {
   /// <summary>Листает список программ: быстрое движение проходит больше, медленное остаётся точным</summary>
   void Apps(double dx, double dy) {
     x += dx * Gain(dx); y += dy;
-    while (Math.Abs(x) >= Step) { int d = Math.Sign(x); send("t", d > 0 ? "1" : "-1"); x -= d * Step; y = 0; steps++; }
-    while (Math.Abs(y) >= RowStep) { int d = Math.Sign(y); send("t", d > 0 ? "down" : "up"); y -= d * RowStep; x = 0; steps++; }
+    while (true) {
+      // Второй шаг труднее остальных: короткий жест должен перейти ровно на одно окно
+      double k = steps == 1 ? 1.7 : 1;
+      if (Math.Abs(x) >= Step * k) { int d = Math.Sign(x); send("t", d > 0 ? "1" : "-1"); x -= d * Step * k; y = 0; steps++; }
+      else if (Math.Abs(y) >= RowStep * k) { int d = Math.Sign(y); send("t", d > 0 ? "down" : "up"); y -= d * RowStep * k; x = 0; steps++; }
+      else break;
+    }
   }
   /// <summary>Множитель от скорости: 1 для медленного движения, до 1,6 для быстрого</summary>
   static double Gain(double d) { return 1 + Math.Min(0.6, Math.Abs(d) / 0.015); }
@@ -204,6 +190,7 @@ class Program : Form {
   [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WindowEvent f, uint pid, uint thread, uint flags);
   readonly System.Windows.Forms.Timer release = new System.Windows.Forms.Timer { Interval = 400 };
   WindowEvent onWindow; // поле, чтобы сборщик мусора не удалил обработчик
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n);
@@ -216,7 +203,7 @@ class Program : Form {
   int expected, got; long number; IntPtr lastWindow; bool active, toMac;
 
   /// <summary>Пишет строку в журнал рядом с программой</summary>
-  static void Log(string s) {
+  public static void Log(string s) {
     try {
       string f = Path.Combine(Dir, "gestures.log");
       if (File.Exists(f) && new FileInfo(f).Length > 500000) File.Delete(f);
@@ -272,7 +259,7 @@ class Program : Form {
   /// <summary>Разбирает системное сообщение с отчётами тачпада</summary>
   void OnRaw(IntPtr handle) {
     // Куда идёт жест, решаем в его начале: список окон Alt+Tab сам становится передним окном
-    if (recognizer.Seen == 0) { toMac = SessionActive(); recognizer.Step = toMac ? 0.055 : 0.07; recognizer.Three = Off("ThreeFingerSlideEnabled"); recognizer.FourOn = Off("FourFingerSlideEnabled"); }
+    if (recognizer.Seen == 0) { toMac = SessionActive(); recognizer.Step = toMac ? 0.065 : 0.07; recognizer.Three = Off("ThreeFingerSlideEnabled"); recognizer.FourOn = Off("FourFingerSlideEnabled"); }
     uint size = 0; GetRawInputData(handle, 0x10000003, null, ref size, 24);
     var raw = new byte[size]; if (GetRawInputData(handle, 0x10000003, raw, ref size, 24) != size || BitConverter.ToInt32(raw, 0) != 2) return;
     IntPtr id = (IntPtr)BitConverter.ToInt64(raw, 8); Hid.Device d;
@@ -293,6 +280,8 @@ class Program : Form {
   [STAThread] static void Main() {
     bool first; using (new Mutex(true, "RdGestures", out first)) {
       if (!first) return;
+      // Без этого список окон на экране с масштабом 200% был бы размытым
+      SetProcessDpiAwarenessContext((IntPtr)(-4));
       // Планировщик Windows запускает задачи с пониженным приоритетом, для жестов это заметная задержка
       using (var me = Process.GetCurrentProcess()) me.PriorityClass = ProcessPriorityClass.High;
       try { Application.Run(new Program(File.ReadAllText(Path.Combine(Dir, "mac.txt")).Trim())); } catch (Exception e) { Log("ошибка: " + e); }
