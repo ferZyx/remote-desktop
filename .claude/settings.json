@@ -1,10 +1,4 @@
 {
-  "permissions": {
-    "deny": [
-      "mcp__remote-desktop-serena-mcp__initial_instructions",
-      "mcp__remote-desktop-serena-mcp__onboarding"
-    ]
-  },
   "enabledPlugins": {
     "serena@claude-plugins-official": false
   }

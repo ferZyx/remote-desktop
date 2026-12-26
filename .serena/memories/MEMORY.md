@@ -11,7 +11,6 @@
 
 ## Справка
 
-- [serena-setup](serena-setup.md) — лаунчер, порты 9149/9151, clangd
 
 ## Feedback
 
